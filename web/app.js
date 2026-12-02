@@ -1,6 +1,6 @@
 // Spread Radar dashboard: polls the scanner's API and renders the board.
 
-import { $, h, cents, signedCents, usd, usdWhole, usdCompact, pct, count, daysLeft, ago, debounce } from "./util.js";
+import { $, h, cents, signedCents, usd, usdWhole, usdCompact, pct, count, daysLeft, ago, dateTime, debounce } from "./util.js";
 import { GapChart } from "./charts.js";
 import { GROUPS, VENUES, venueKey, language, setLanguage, isTranslated, titleOf, otherTitleOf, outcomesOf, tagsOf, rewardTerms, rewardNote, rewardNext, passedOverNote } from "./labels.js";
 import { setupDrawer, openDrawer, openMarket, refreshDrawer } from "./detail.js";
@@ -359,6 +359,7 @@ function renderStatus() {
   $("#lang").hidden = !s.translations;
   // Quotes by size need the order books a server may be set not to keep.
   $("#f-min-shares-field").hidden = !s.depth;
+  renderBuild(s.build);
 
   const errors = [s.errors.catalog, s.errors.prices].filter(Boolean);
   const code = (value) => h("code", null, value);
@@ -397,6 +398,23 @@ function renderStatus() {
   } else {
     $("#notice").hidden = true;
   }
+}
+
+/**
+ * Which build is answering, at the foot of the page. A site that deploys from
+ * a branch can lag behind it, and this is how to tell.
+ */
+function renderBuild(build) {
+  const line = $("#build");
+  line.hidden = !build;
+  if (!build) return;
+  const short = build.commit?.slice(0, 7);
+  const commit = !short
+    ? "未标注"
+    : build.repository
+      ? h("a", { href: "https://github.com/" + build.repository + "/commit/" + build.commit, target: "_blank", rel: "noopener noreferrer", title: "在 GitHub 上查看这次提交" }, short)
+      : h("code", null, short);
+  line.replaceChildren("当前版本 ", commit, " · 启动于 " + dateTime(build.started_at / 1000));
 }
 
 // ── board: figures, chart, table ───────────────────────────────────────────

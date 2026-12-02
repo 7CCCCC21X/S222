@@ -279,7 +279,9 @@ fn now_ms() -> i64 {
 /// Rounds to `places` decimals, so that JSON carries `0.9845`, not `0.9845000000000002`.
 fn round(value: f64, places: i32) -> f64 {
     let scale = 10f64.powi(places);
-    (value * scale).round() / scale
+    // Adding zero turns a negative zero, which is what an empty sum of floats
+    // comes to, into the plain one: JSON would carry `-0.0` and a page show "-0".
+    (value * scale).round() / scale + 0.0
 }
 
 fn round_opt(value: Option<f64>, places: i32) -> Option<f64> {
@@ -334,6 +336,12 @@ async fn status(State(ctx): State<Ctx>) -> Json<Value> {
         "totals": snapshot.as_ref().map(|s| totals_json(&s.totals)),
         "errors": { "catalog": health.catalog_error, "prices": health.price_error },
         "version": env!("CARGO_PKG_VERSION"),
+        // Which build is answering: a site that deploys from a branch can lag behind it.
+        "build": {
+            "commit": app.cfg.commit,
+            "repository": app.cfg.repository,
+            "started_at": app.started_at,
+        },
     }))
 }
 
@@ -1618,6 +1626,16 @@ mod tests {
     fn rounding_keeps_json_numbers_short() {
         assert_eq!(round(0.984_500_000_000_000_2, 4), 0.9845);
         assert_eq!(round(-0.004_999, 3), -0.005);
+        // An empty sum of floats is a negative zero; it goes out as a plain one.
+        let nothing: f64 = std::iter::empty::<f64>().sum();
+        assert_eq!(
+            serde_json::to_string(&json!(round(nothing, 0))).unwrap(),
+            "0.0"
+        );
+        assert_eq!(
+            serde_json::to_string(&json!(round(-0.0004, 2))).unwrap(),
+            "0.0"
+        );
         assert_eq!(round_opt(None, 2), None);
         assert_eq!(
             serde_json::to_string(&json!(round(0.1 + 0.2, 5))).unwrap(),

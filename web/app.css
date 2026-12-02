@@ -950,6 +950,17 @@ table.pairs {
   font-weight: 600;
 }
 
+/* Which build is running: for telling whether a deployment has caught up. */
+.build {
+  padding: 0 4px;
+  color: var(--ink-2);
+  font-size: 12px;
+}
+
+.build a {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
 .howto ol,
 .howto ul {
   margin: 0;

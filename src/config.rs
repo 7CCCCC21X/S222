@@ -25,6 +25,11 @@ pub struct Config {
     /// How often the full order books of the markets on the board are read, for
     /// quotes that look past dust. `None` leaves them unread.
     pub depth_interval: Option<Duration>,
+    /// The commit this deployment was built from, when the host says: Railway
+    /// sets `RAILWAY_GIT_COMMIT_SHA` on deployments triggered from GitHub.
+    pub commit: Option<String>,
+    /// Its repository on GitHub as `owner/name`, for linking to the commit.
+    pub repository: Option<String>,
 }
 
 impl Config {
@@ -50,6 +55,13 @@ impl Config {
             depth_interval: Some(parsed("DEPTH_REFRESH_SECS", 60))
                 .filter(|secs| *secs > 0)
                 .map(|secs: u64| Duration::from_secs(secs.clamp(15, 3600))),
+            commit: var("RAILWAY_GIT_COMMIT_SHA")
+                .or_else(|| var("GIT_COMMIT"))
+                .and_then(|sha| commit_id(&sha)),
+            repository: var("RAILWAY_GIT_REPO_OWNER")
+                .zip(var("RAILWAY_GIT_REPO_NAME"))
+                .map(|(owner, name)| format!("{owner}/{name}"))
+                .filter(|repository| is_repository(repository)),
         }
     }
 
@@ -69,6 +81,25 @@ impl Config {
             "mainnet"
         }
     }
+}
+
+/// A commit id as given by the host, lower-cased. `None` for anything that is
+/// not one, so that nothing else can end up on the page in its place.
+fn commit_id(raw: &str) -> Option<String> {
+    let sha = raw.trim().to_ascii_lowercase();
+    ((7..=64).contains(&sha.len()) && sha.chars().all(|c| c.is_ascii_hexdigit())).then_some(sha)
+}
+
+/// Whether this reads as `owner/name` of a GitHub repository.
+fn is_repository(raw: &str) -> bool {
+    let part = |part: &str| {
+        !part.is_empty()
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    raw.split_once('/')
+        .is_some_and(|(owner, name)| part(owner) && part(name))
 }
 
 /// Whether an on-by-default switch was turned off: `0`, `false`, `off` or `no`, in any case.
@@ -111,5 +142,21 @@ mod tests {
             assert!(!switched_off(Some(on)), "{on}");
         }
         assert!(!switched_off(None));
+    }
+
+    #[test]
+    fn only_a_commit_id_is_taken_for_one() {
+        assert_eq!(
+            commit_id(" D0BEB8F5C55B36DF7D674D55965A23B8D54AD69B\n").as_deref(),
+            Some("d0beb8f5c55b36df7d674d55965a23b8d54ad69b")
+        );
+        assert_eq!(commit_id("dfee3ac").as_deref(), Some("dfee3ac"));
+        for not_one in ["", "abc", "main", "<b>dfee3ac</b>", "dfee3ac; rm -rf"] {
+            assert_eq!(commit_id(not_one), None, "{not_one}");
+        }
+        assert!(is_repository("7CCCCC21X/S222") && is_repository("some-org/some.repo_1"));
+        for not_one in ["S222", "a/b/c", "a/", "/b", "a b/c", "a/b?x=1"] {
+            assert!(!is_repository(not_one), "{not_one}");
+        }
     }
 }

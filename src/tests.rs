@@ -356,6 +356,8 @@ async fn start_venues(key: Option<&str>) -> (Arc<Venues>, Config) {
         catalog_interval: Duration::from_secs(900),
         depth_limit: 50,
         depth_interval: Some(Duration::from_secs(60)),
+        commit: Some("0123456789abcdef0123456789abcdef01234567".to_string()),
+        repository: Some("someone/spread-radar".to_string()),
         // The tests fetch translations themselves, where they need them.
         translate_titles: true,
     };
@@ -890,6 +892,13 @@ async fn quotes_for_a_size_look_past_small_orders() {
     // The scan kept the books of the pair that crossed; nothing else has been read yet.
     assert_eq!(status["depth"]["books"], 1);
     assert_eq!(status["depth"]["interval_secs"], 60);
+    // Which build is answering, and since when.
+    assert_eq!(
+        status["build"]["commit"],
+        "0123456789abcdef0123456789abcdef01234567"
+    );
+    assert_eq!(status["build"]["repository"], "someone/spread-radar");
+    assert!(status["build"]["started_at"].as_i64().unwrap() <= status["now"].as_i64().unwrap());
 
     // As scanned: the first pair crosses at the top of both books for 196 shares.
     let plain = pairs("").await;

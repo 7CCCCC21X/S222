@@ -92,7 +92,8 @@ export function pct(ratio) {
 /** A count of shares or markets. */
 export function count(value, maxDecimals = 0) {
   if (value == null || !Number.isFinite(value)) return DASH;
-  return value.toLocaleString("en-US", { maximumFractionDigits: maxDecimals });
+  // `|| 0` turns a negative zero into a plain one: nothing is not "-0".
+  return (value || 0).toLocaleString("en-US", { maximumFractionDigits: maxDecimals });
 }
 
 /** Time left until a market ends. */

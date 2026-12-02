@@ -43,6 +43,8 @@ pub struct App {
     depths: RwLock<Depths>,
     /// Wakes the price loop when a complete catalog has just been published.
     catalog_ready: Notify,
+    /// When this process started, in unix milliseconds.
+    pub started_at: i64,
 }
 
 /// Progress and failures of the background loops, for the status endpoint.
@@ -87,6 +89,7 @@ impl App {
             translations: RwLock::default(),
             depths: RwLock::default(),
             catalog_ready: Notify::new(),
+            started_at: now_ms(),
         })
     }
 
