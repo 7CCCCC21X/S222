@@ -1,5 +1,5 @@
-// Charts: a canvas scatter for the gap overview, an SVG chart for series in the
-// detail view, and the sparkline of a stat tile. Colours come from the CSS roles.
+// Charts: a canvas scatter for the gap overview and an SVG chart for series in
+// the detail view. Colours come from the CSS roles.
 
 import { h, svg, niceTicks, cents, signedCents } from "./util.js";
 
@@ -38,28 +38,6 @@ function fillTooltip(tip, { title, rows, foot }) {
     title ? h("div", { class: "tt-title" }, title) : null,
     ...rows.map(tooltipRow),
     foot ? h("div", { class: "tt-row", style: { marginTop: "4px" } }, h("span", null, foot)) : "",
-  );
-}
-
-// ── sparkline ──────────────────────────────────────────────────────────────
-
-/** A stat tile's trend: a quiet line with the latest value marked. */
-export function sparkline(values, { width = 96, height = 30 } = {}) {
-  const usable = values.filter((v) => Number.isFinite(v));
-  if (usable.length < 2) return null;
-  // Thin a long history to about one point per two pixels.
-  const stride = Math.max(1, Math.ceil(usable.length / (width / 2)));
-  const points = usable.filter((_, i) => (usable.length - 1 - i) % stride === 0);
-  const [min, max] = [Math.min(...points), Math.max(...points)];
-  const pad = 4;
-  const x = (i) => pad + (i * (width - 2 * pad)) / (points.length - 1);
-  const y = (v) => (max === min ? height / 2 : height - pad - ((v - min) * (height - 2 * pad)) / (max - min));
-  const path = points.map((v, i) => `${i ? "L" : "M"}${x(i).toFixed(1)},${y(v).toFixed(1)}`).join("");
-  return svg(
-    "svg",
-    { class: "spark", viewBox: `0 0 ${width} ${height}`, "aria-hidden": "true" },
-    svg("path", { d: path }),
-    svg("circle", { cx: x(points.length - 1), cy: y(points.at(-1)), r: 3 }),
   );
 }
 

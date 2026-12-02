@@ -3,18 +3,22 @@
 //! Two loops run side by side. The catalog loop pages through Predict's open
 //! markets and looks each linked one up on Polymarket. The price loop reads the
 //! top of both books for every pair, then the full books of the pairs that cross.
+//! A third, in `translate`, collects Chinese titles.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
+use crate::arb::Top;
 use crate::config::Config;
 use crate::http::ApiError;
-use crate::model::{Catalog, Pair, PairState, Snapshot, Totals};
+use crate::model::{Catalog, Pair, PairState, Snapshot, Solo};
 use crate::polymarket::PolyClient;
 use crate::predict::{self, Market, PredictClient};
+use crate::translate::{self, Translations};
 
 /// History is kept at most this long, at one point per minute.
 const HISTORY_SPAN_SECS: i64 = 24 * 3600;
@@ -33,6 +37,9 @@ pub struct App {
     snapshot: RwLock<Option<Arc<Snapshot>>>,
     health: Mutex<Health>,
     history: Mutex<History>,
+    translations: RwLock<Translations>,
+    /// Wakes the price loop when a complete catalog has just been published.
+    catalog_ready: Notify,
 }
 
 /// Progress and failures of the background loops, for the status endpoint.
@@ -58,16 +65,8 @@ pub struct EdgePoint {
     pub cost: f32,
 }
 
-/// One minute of the whole board.
-#[derive(Debug, Clone, Copy)]
-pub struct BoardPoint {
-    pub at: i64,
-    pub totals: Totals,
-}
-
 #[derive(Debug, Default)]
 struct History {
-    board: VecDeque<BoardPoint>,
     pairs: HashMap<u64, VecDeque<EdgePoint>>,
     last_recorded: i64,
 }
@@ -82,6 +81,8 @@ impl App {
             snapshot: RwLock::default(),
             health: Mutex::default(),
             history: Mutex::default(),
+            translations: RwLock::default(),
+            catalog_ready: Notify::new(),
         })
     }
 
@@ -102,17 +103,22 @@ impl App {
     }
 
     fn publish_catalog(&self, catalog: Catalog) {
+        let complete = catalog.complete;
         *self.catalog.write().expect("catalog lock") = Some(Arc::new(catalog));
+        if complete {
+            // Price it right away rather than at the next tick, so that the board
+            // never shows a finished catalog beside prices of an unfinished one.
+            self.catalog_ready.notify_one();
+        }
     }
 
-    pub fn board_history(&self) -> Vec<BoardPoint> {
-        self.history
-            .lock()
-            .expect("history lock")
-            .board
-            .iter()
-            .copied()
-            .collect()
+    /// The Chinese titles collected so far.
+    pub fn translations(&self) -> RwLockReadGuard<'_, Translations> {
+        self.translations.read().expect("translations lock")
+    }
+
+    pub fn translations_mut(&self) -> RwLockWriteGuard<'_, Translations> {
+        self.translations.write().expect("translations lock")
     }
 
     pub fn pair_history(&self, id: u64) -> Vec<EdgePoint> {
@@ -135,6 +141,9 @@ impl App {
         }
         tokio::spawn(catalog_loop(self.clone()));
         tokio::spawn(price_loop(self.clone()));
+        if self.cfg.translate_titles {
+            tokio::spawn(translate::run(self.clone()));
+        }
     }
 }
 
@@ -193,10 +202,10 @@ async fn catalog_loop(app: Arc<App>) {
     }
 }
 
-/// Whether a Predict market can be one side of a pair: linked to Polymarket, and
-/// open for taking as well as making.
-fn pairable(market: &Market) -> bool {
-    !market.polymarket_condition_ids.is_empty() && market.trading_status == "OPEN"
+/// Whether a Predict market is open for taking as well as making. Markets that
+/// only accept resting orders, or none, cannot be traded against.
+fn tradable(market: &Market) -> bool {
+    market.trading_status == "OPEN"
 }
 
 /// Looks up the Polymarket twins of one page of Predict markets and joins them.
@@ -248,8 +257,14 @@ async fn refresh_catalog(app: &Arc<App>) -> Result<Catalog, ApiError> {
             .filter(|m| seen.insert(m.id))
             .collect();
         catalog.predict_open += fresh.len();
-        let linked: Vec<Market> = fresh.into_iter().filter(pairable).collect();
+        let (linked, unlinked): (Vec<Market>, Vec<Market>) = fresh
+            .into_iter()
+            .filter(tradable)
+            .partition(|m| !m.polymarket_condition_ids.is_empty());
         catalog.linked += linked.len();
+        catalog
+            .solos
+            .extend(unlinked.iter().filter_map(Solo::build));
         if !linked.is_empty() {
             matching.push_back(tokio::spawn(match_page(app.clone(), linked)));
         }
@@ -269,6 +284,7 @@ async fn refresh_catalog(app: &Arc<App>) -> Result<Catalog, ApiError> {
         if publish {
             app.publish_catalog(Catalog {
                 pairs: catalog.pairs.clone(),
+                solos: catalog.solos.clone(),
                 built_at: now_ms(),
                 complete: false,
                 predict_open: catalog.predict_open,
@@ -294,13 +310,16 @@ async fn price_loop(app: Arc<App>) {
     let mut ticker = tokio::time::interval(app.cfg.scan_interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        ticker.tick().await;
+        tokio::select! {
+            _ = ticker.tick() => {}
+            () = app.catalog_ready.notified() => ticker.reset(),
+        }
         let Some(catalog) = app.catalog() else {
             // Poll quickly until the first pairs arrive.
             ticker.reset_after(Duration::from_secs(1));
             continue;
         };
-        if catalog.pairs.is_empty() {
+        if catalog.pairs.is_empty() && catalog.solos.is_empty() {
             continue;
         }
         match scan(&app, catalog).await {
@@ -330,7 +349,12 @@ async fn price_loop(app: Arc<App>) {
 async fn scan(app: &App, catalog: Arc<Catalog>) -> Result<Snapshot, ApiError> {
     let started = Instant::now();
     let pairs = &catalog.pairs;
-    let ids: Vec<u64> = pairs.iter().map(|p| p.id).collect();
+    // One round of Predict quotes covers the pairs and the Predict-only markets alike.
+    let ids: Vec<u64> = pairs
+        .iter()
+        .map(|p| p.id)
+        .chain(catalog.solos.iter().map(|s| s.id))
+        .collect();
     let tokens: Vec<String> = pairs.iter().map(|p| p.poly_token.clone()).collect();
 
     // Top of book for everything: cheap, and enough to tell which pairs cross.
@@ -343,6 +367,12 @@ async fn scan(app: &App, catalog: Arc<Catalog>) -> Result<Snapshot, ApiError> {
             let poly = prices.get(&pair.poly_token).copied().unwrap_or_default();
             PairState::from_tops(pair, predict, poly)
         })
+        .collect();
+
+    let solo_tops: Vec<Top> = catalog
+        .solos
+        .iter()
+        .map(|solo| quotes.get(&solo.id).copied().unwrap_or_default())
         .collect();
 
     // Full books for the pairs that cross: the top level alone says nothing about
@@ -380,6 +410,7 @@ async fn scan(app: &App, catalog: Arc<Catalog>) -> Result<Snapshot, ApiError> {
         totals: Snapshot::totals_of(pairs, &states, at / 1000),
         states,
         catalog,
+        solo_tops,
         took_ms: started.elapsed().as_millis() as u64,
         depth_skipped,
     })
@@ -411,14 +442,6 @@ fn record_history(app: &App, snapshot: &Snapshot) {
     }
     history.last_recorded = at;
     let horizon = at - HISTORY_SPAN_SECS;
-
-    history.board.push_back(BoardPoint {
-        at,
-        totals: snapshot.totals,
-    });
-    while history.board.front().is_some_and(|p| p.at < horizon) {
-        history.board.pop_front();
-    }
 
     let mut live: HashSet<u64> = HashSet::new();
     for (pair, state) in snapshot.catalog.pairs.iter().zip(&snapshot.states) {

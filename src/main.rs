@@ -11,6 +11,7 @@ mod predict;
 mod scanner;
 #[cfg(test)]
 mod tests;
+mod translate;
 
 use std::io::IsTerminal;
 use std::net::SocketAddr;

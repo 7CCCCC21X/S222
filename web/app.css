@@ -358,28 +358,6 @@ main {
   text-overflow: ellipsis;
 }
 
-.tile .spark {
-  position: absolute;
-  right: 12px;
-  top: 14px;
-  width: 96px;
-  height: 30px;
-}
-
-.spark path {
-  fill: none;
-  stroke: var(--axis);
-  stroke-width: 1.5;
-  stroke-linejoin: round;
-  stroke-linecap: round;
-}
-
-.spark circle {
-  fill: var(--accent);
-  stroke: var(--surface);
-  stroke-width: 2;
-}
-
 /* ── filters ─────────────────────────────────────────── */
 
 .filters {
@@ -426,6 +404,18 @@ main {
   font-weight: 600;
 }
 
+.seg.compact {
+  padding: 2px;
+  border-radius: 8px;
+}
+
+.seg.compact button {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 6px;
+  font-size: 12.5px;
+}
+
 .field {
   display: inline-flex;
   align-items: center;
@@ -456,6 +446,29 @@ main {
 .field input::placeholder {
   color: var(--ink-2);
   opacity: 0.6;
+}
+
+.field select {
+  height: 28px;
+  margin-right: -4px;
+  padding: 0 2px;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--ink);
+  cursor: pointer;
+}
+
+/* Where supported, a select is as wide as its chosen option rather than its longest one. */
+@supports (field-sizing: content) {
+  .field select {
+    field-sizing: content;
+  }
+}
+
+.field select option {
+  background: var(--surface);
+  color: var(--ink);
 }
 
 .field.search {
@@ -780,6 +793,17 @@ table.pairs {
   white-space: normal;
 }
 
+.market .title[lang="zh"] {
+  line-height: 1.45;
+}
+
+.drawer-head .original {
+  margin-top: 2px;
+  color: var(--ink-2);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+
 .market .title {
   display: -webkit-box;
   -webkit-box-orient: vertical;
@@ -991,6 +1015,12 @@ table.pairs {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 12px;
+}
+
+/* A Predict-only market has one venue to show, so it takes the full width. */
+.quotes.single,
+.books.single {
+  grid-template-columns: 1fr;
 }
 
 .quote {
@@ -1244,10 +1274,6 @@ table.pairs {
 
   .tile .value {
     font-size: 22px;
-  }
-
-  .tile .spark {
-    display: none;
   }
 
   .tile .hint {

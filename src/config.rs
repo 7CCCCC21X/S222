@@ -20,6 +20,8 @@ pub struct Config {
     pub catalog_interval: Duration,
     /// Most pairs whose full order books are fetched per scan.
     pub depth_limit: usize,
+    /// Whether to collect Predict's Chinese translations of market titles.
+    pub translate_titles: bool,
 }
 
 impl Config {
@@ -41,6 +43,7 @@ impl Config {
                 parsed("CATALOG_REFRESH_SECS", 900).clamp(60, 86_400),
             ),
             depth_limit: parsed("DEPTH_PAIRS_LIMIT", 300).clamp(10, 500),
+            translate_titles: !switched_off(var("TRANSLATE_TITLES").as_deref()),
         }
     }
 
@@ -62,6 +65,15 @@ impl Config {
     }
 }
 
+/// Whether an on-by-default switch was turned off: `0`, `false`, `off` or `no`, in any case.
+fn switched_off(raw: Option<&str>) -> bool {
+    raw.is_some_and(|value| {
+        ["0", "false", "off", "no"]
+            .iter()
+            .any(|off| value.eq_ignore_ascii_case(off))
+    })
+}
+
 /// A variable's value, treating unset and blank alike.
 fn var(name: &str) -> Option<String> {
     std::env::var(name)
@@ -77,5 +89,21 @@ fn parsed<T: std::str::FromStr + Copy>(name: &str, default: T) -> T {
             tracing::warn!("ignoring {name}={raw:?}: not a valid value, using the default");
             default
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_switch_is_off_only_when_it_says_so() {
+        for off in ["0", "false", "False", "OFF", "no"] {
+            assert!(switched_off(Some(off)), "{off}");
+        }
+        for on in ["1", "true", "yes", "anything"] {
+            assert!(!switched_off(Some(on)), "{on}");
+        }
+        assert!(!switched_off(None));
     }
 }

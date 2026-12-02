@@ -29,6 +29,10 @@
         <div id="status" class="status" data-state="loading" role="status" aria-live="polite">
           <span class="dot"></span><span id="status-text">连接中…</span>
         </div>
+        <div class="seg compact" role="group" aria-label="市场标题语言" id="lang" title="市场标题显示中文翻译还是英文原文">
+          <button type="button" data-lang="zh" aria-pressed="true">中文</button>
+          <button type="button" data-lang="en" aria-pressed="false">EN</button>
+        </div>
         <button id="theme-toggle" class="icon-btn" type="button" title="切换明暗主题" aria-label="切换明暗主题">
           <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
             <path d="M8 1.5a6.5 6.5 0 1 0 0 13V1.5z" fill="currentColor" />
@@ -41,25 +45,49 @@
     <main>
       <section id="notice" class="card notice" hidden></section>
 
-      <section id="kpis" class="kpis" aria-label="概览"></section>
-
       <section class="filters" aria-label="筛选">
         <div class="seg" role="group" aria-label="视图" id="modes">
           <button type="button" data-mode="taker" aria-pressed="true" title="两边同时吃单，买入 Yes + No 锁定差价">吃单套利</button>
           <button type="button" data-mode="maker" aria-pressed="false" title="在 Predict 挂单，成交后去 Polymarket 吃单对冲">挂单对冲</button>
           <button type="button" data-mode="gap" aria-pressed="false" title="两边中间价的差距">中间价差</button>
+          <button type="button" data-mode="solo" aria-pressed="false" title="只在 Predict 上有、Polymarket 没有对应的市场">Predict 独立</button>
         </div>
         <label class="field search">
           <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
             <circle cx="7" cy="7" r="5" fill="none" stroke="currentColor" stroke-width="1.6" />
             <path d="M11 11l3.5 3.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
           </svg>
-          <input id="f-q" type="search" placeholder="搜索市场（英文关键词）" autocomplete="off" aria-label="搜索市场" />
+          <input id="f-q" type="search" placeholder="搜索市场（中文或英文）" autocomplete="off" aria-label="搜索市场" />
         </label>
         <div class="menu" id="groups-menu">
           <button type="button" id="groups-btn" aria-haspopup="true" aria-expanded="false">分类：全部</button>
           <div class="menu-pop" id="groups-pop" hidden></div>
         </div>
+        <label class="field" data-modes="taker maker gap" title="单场比赛（球赛、电竞对局）的市场几天内就结算，开赛后价格跳动大、价差多是瞬时的">
+          比赛盘
+          <select id="f-matches">
+            <option value="none">全部隐藏</option>
+            <option value="pregame">只隐藏进行中的</option>
+            <option value="all">全部显示</option>
+          </select>
+        </label>
+        <label class="field" data-modes="taker maker gap" title="按距 Polymarket 标注的到期日还有多久筛选">
+          到期
+          <select id="f-horizon">
+            <option value="any">不限</option>
+            <option value="7">7 天以上</option>
+            <option value="30">30 天以上（远期）</option>
+            <option value="90">90 天以上</option>
+            <option value="le7">7 天以内</option>
+            <option value="custom">自定义…</option>
+          </select>
+        </label>
+        <label class="field" data-horizon="custom" title="距到期至少多少天">
+          ≥<input id="f-min-days" type="number" min="0" step="1" inputmode="decimal" placeholder="不限" />天
+        </label>
+        <label class="field" data-horizon="custom" title="距到期最多多少天">
+          ≤<input id="f-max-days" type="number" min="0" step="1" inputmode="decimal" placeholder="不限" />天
+        </label>
         <label class="field" data-modes="taker" title="按深度吃单后可锁定的利润下限">
           利润 ≥ $<input id="f-min-profit" type="number" min="0" step="1" inputmode="decimal" placeholder="不限" />
         </label>
@@ -72,33 +100,35 @@
         <label class="field" data-modes="gap" title="两边各自的买卖价差上限；报价太宽的市场中间价没有意义">
           买卖价差 ≤<input id="f-max-width" type="number" min="0" step="1" inputmode="decimal" placeholder="不限" />¢
         </label>
-        <label class="field" data-modes="maker gap" title="Predict 近 24 小时成交额下限">
+        <label class="field" data-modes="solo" title="Predict 盘口的买卖价差上限">
+          买卖价差 ≤<input id="f-solo-width" type="number" min="0" step="1" inputmode="decimal" placeholder="不限" />¢
+        </label>
+        <label class="field" data-modes="maker gap solo" title="Predict 近 24 小时成交额下限">
           Predict 24h ≥ $<input id="f-min-volume" type="number" min="0" step="100" inputmode="decimal" placeholder="不限" />
         </label>
         <label class="field" data-modes="maker gap" title="Polymarket 流动性下限">
           Polymarket 流动性 ≥ $<input id="f-min-liquidity" type="number" min="0" step="1000" inputmode="decimal" placeholder="不限" />
         </label>
-        <label class="field" title="距 Polymarket 标注的到期日最多多少天">
-          到期 ≤<input id="f-max-days" type="number" min="0" step="1" inputmode="decimal" placeholder="不限" />天
-        </label>
         <div class="toggles">
-          <label class="check" title="只保留盘口价扣费后仍有正价差的市场">
+          <label class="check" data-modes="taker maker gap" title="只保留盘口价扣费后仍有正价差的市场">
             <input id="f-crossed" type="checkbox" />只看可套利
           </label>
-          <label class="check" title="只保留两个平台都同时有买价和卖价的市场">
-            <input id="f-two-sided" type="checkbox" />两边都有买卖报价
+          <label class="check" title="只保留同时有买价和卖价的市场">
+            <input id="f-two-sided" type="checkbox" /><span id="f-two-sided-label">两边都有买卖报价</span>
           </label>
           <label class="check" title="结果已被提议、正在结算流程中的市场默认隐藏">
             <input id="f-resolving" type="checkbox" />包含结算中的市场
           </label>
-          <label class="check" title="比赛已开始的体育市场，价格跳动快，价差多为瞬时">
-            <input id="f-in-play" type="checkbox" checked />包含进行中的比赛
+          <label class="check" data-modes="solo" title="涨跌轮次是 5 分钟、15 分钟或一天一期的滚动盘，数量多、存活时间短">
+            <input id="f-rounds" type="checkbox" />包含涨跌轮次
           </label>
           <button type="button" class="link-btn" id="f-reset">重置筛选</button>
         </div>
       </section>
 
-      <section class="card" aria-labelledby="gap-title">
+      <section id="kpis" class="kpis" aria-label="当前筛选下的概览"></section>
+
+      <section class="card" id="gap-card" aria-labelledby="gap-title">
         <div class="card-head">
           <h2 id="gap-title">价差分布</h2>
           <p class="sub" id="gap-sub">每个点是一个两边买卖报价都够紧（价差 ≤ 10¢）的市场：横轴是 Polymarket 中间价，纵轴是 Predict 中间价比它高多少。两条轴都做了非线性展开，把接近 0 / 100¢ 的价格和 1¢ 以内的小价差拉开来看。</p>
@@ -149,7 +179,16 @@
             <b>手续费：</b>Predict 吃单费 = 费率 × min(p, 1 − p) × 份数，买入时从到手份数里扣；Polymarket 吃单费 = 份数 × 费率 × p × (1 − p)，费率因品类而异（0 ~ 0.05）。两边挂单（maker）都不收费。
           </p>
           <p>
-            <b>挂单对冲：</b>在 Predict 挂买单成交后，立刻去 Polymarket 买 No 对冲，不亏的最高挂买价 = 1 − Polymarket 买 No 的含费成本；挂卖同理。「挂单价差」是按 Predict 当前最优价挂单时每份能赚多少，前提是真的能成交。
+            <b>挂单对冲：</b>在 Predict 挂买单成交后，立刻去 Polymarket 买 No 对冲，不亏的最高挂买价 = 1 − Polymarket 买 No 的含费成本；挂卖同理。「挂单空间」是按 Predict 当前最优价挂单时每份能赚多少，前提是真的能成交。
+          </p>
+          <p>
+            <b>比赛盘和到期：</b>单场比赛（有开赛时间的球赛、电竞对局）的市场几天内就结算，开赛后盘口跳得快，价差大多转瞬即逝，所以默认隐藏；「比赛盘」里可以改成只隐藏进行中的，或全部显示。「到期」可以只留远期市场。上面的概览数字和图表都跟着当前筛选走。
+          </p>
+          <p>
+            <b>Predict 独立市场：</b>Predict 上开放、但没有标注 Polymarket 对应市场的问题，没有可比的另一边，只列出它自己的盘口、成交额和挂单积分。其中 5 分钟 / 15 分钟一期的涨跌轮次数量很多，默认不显示。
+          </p>
+          <p>
+            <b>中文标题：</b>用的是 Predict 官方提供的翻译，后台按接口限额逐个事件抓取，正在看的行优先，其余陆续补齐；还没抓到的、以及 Predict 没有翻译的（少数，多为电竞对局）显示英文原文。Polymarket 没有翻译，两边是同一个问题，所以共用一份。搜索时中英文都能匹配；显示中文时，鼠标悬停在标题上或点开详情可以看到英文原文。
           </p>
           <p>
             <b>务必自己核对：</b>两边的结算规则和数据源可能不完全一致；两条腿无法原子成交，先成交的一边有敞口；资金分别锁在 BNB Chain（USDT）和 Polygon（USDC）直到结算；最小下单量、滑点、提款与跨链成本都未计入。本页只读取公开行情，不构成投资建议。
@@ -163,6 +202,7 @@
       <div class="drawer-head">
         <div style="min-width: 0">
           <h2 id="drawer-title"></h2>
+          <p class="original" id="drawer-original"></p>
           <div class="tags" id="drawer-tags"></div>
           <div class="drawer-links" id="drawer-links"></div>
         </div>

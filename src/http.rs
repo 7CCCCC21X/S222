@@ -46,6 +46,16 @@ pub enum ApiError {
 }
 
 impl ApiError {
+    /// The HTTP status the venue answered with, when the failure is one.
+    pub fn status(&self) -> Option<u16> {
+        match self {
+            ApiError::Unauthorized { status, .. } | ApiError::Status { status, .. } => {
+                Some(*status)
+            }
+            ApiError::Transport { .. } | ApiError::Decode { .. } => None,
+        }
+    }
+
     /// Whether `venue` refused our credentials.
     pub fn is_refusal_by(&self, venue: &str) -> bool {
         matches!(self, ApiError::Unauthorized { venue: refused_by, .. } if *refused_by == venue)

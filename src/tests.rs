@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Once};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -66,6 +66,7 @@ fn gamma_markets() -> Vec<Value> {
         }),
         json!({
             "conditionId": "0xBBB", "question": "Will the second thing happen?", "slug": "second", "endDate": "2029-01-01T00:00:00Z",
+            "gameStartTime": "2020-01-01 15:00:00+00",
             "outcomes": "[\"Yes\", \"No\"]", "clobTokenIds": "[\"b-yes\", \"b-no\"]", "acceptingOrders": true,
             "feesEnabled": true, "feeType": "sports_fees_v3", "feeSchedule": { "rate": 0.05, "exponent": 1 },
             "liquidityNum": 9000, "volume24hr": null, "events": [],
@@ -84,6 +85,7 @@ fn predict_book(id: u64) -> Option<Sides> {
     match id {
         1 => Some((vec![[0.30, 500.0]], vec![[0.35, 300.0], [0.32, 200.0]])),
         2 => Some((vec![[0.50, 100.0]], vec![[0.52, 100.0]])),
+        3 => Some((vec![[0.10, 40.0], [0.12, 60.0]], vec![[0.15, 70.0]])),
         _ => None,
     }
 }
@@ -197,6 +199,28 @@ async fn predict_series(
     )
 }
 
+/// Chinese for the first category only; the others have no translation yet.
+async fn predict_translations(
+    headers: HeaderMap,
+    Path(slug): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    assert_eq!(query["languages"], "zh-CN");
+    let translations = match slug.as_str() {
+        "slug-1" => json!({ "zh-CN": {
+            "category": { "title": "第一件事", "shortTitle": null },
+            "markets": [{ "id": 1, "title": "第一", "question": "第一件事会发生吗？", "description": "",
+                          "outcomes": [{ "index": 1, "name": "是" }, { "index": 2, "name": "否" }] }],
+        }}),
+        "slug-404" => {
+            let missing = json!({ "success": false, "code": 404, "error": "not_found", "message": "no such category" });
+            return (StatusCode::NOT_FOUND, Json(missing)).into_response();
+        }
+        _ => json!({}),
+    };
+    predict_reply(&headers, json!({ "translations": translations }))
+}
+
 async fn gamma(Query(query): Query<Vec<(String, String)>>) -> Json<Vec<Value>> {
     let wanted: Vec<String> = values(&query, "condition_ids")
         .iter()
@@ -291,6 +315,10 @@ async fn start_venues(key: Option<&str>) -> (Arc<Venues>, Config) {
         .route("/v1/markets/orderbooks", get(predict_books))
         .route("/v1/markets/{id}/orderbook", get(predict_one_book))
         .route("/v1/markets/{id}/timeseries", get(predict_series))
+        .route(
+            "/v1/categories/{slug}/translations",
+            get(predict_translations),
+        )
         .route("/gamma/markets", get(gamma))
         .route("/clob/prices", post(clob_prices))
         .route("/clob/books", post(clob_books))
@@ -308,6 +336,8 @@ async fn start_venues(key: Option<&str>) -> (Arc<Venues>, Config) {
         scan_interval: Duration::from_secs(15),
         catalog_interval: Duration::from_secs(900),
         depth_limit: 50,
+        // The tests fetch translations themselves, where they need them.
+        translate_titles: true,
     };
     (venues, config)
 }
@@ -357,6 +387,11 @@ async fn scans_both_venues_and_serves_the_board() {
         vec![1, 2]
     );
     assert_eq!(catalog.pairs[0].poly_token, "a-yes");
+    // The one open market Predict does not link anywhere is kept on its own.
+    assert_eq!(
+        catalog.solos.iter().map(|s| s.id).collect::<Vec<_>>(),
+        vec![3]
+    );
 
     let snapshot = app.snapshot().unwrap();
     let (shares, profit) = expected_fill();
@@ -373,6 +408,10 @@ async fn scans_both_venues_and_serves_the_board() {
     assert!((depth.fill.shares - shares).abs() < 1e-9 && (depth.fill.profit - profit).abs() < 1e-9);
     assert!(snapshot.states[1].depth.is_none());
     assert!(snapshot.states[1].edge.unwrap().net < 0.0);
+    assert_eq!(
+        (snapshot.solo_tops[0].bid, snapshot.solo_tops[0].ask),
+        (Some(0.12), Some(0.15))
+    );
 
     let api = serve(crate::api::router(app.clone())).await;
     let (_, status) = get_json(&format!("{api}/api/status")).await;
@@ -381,7 +420,14 @@ async fn scans_both_venues_and_serves_the_board() {
         (Some("ok"), Some("mainnet"))
     );
     assert_eq!(status["totals"]["arbs"], 1);
-    assert_eq!(status["catalog"]["pairs"], 2);
+    assert_eq!(
+        (
+            status["catalog"]["pairs"].as_u64(),
+            status["catalog"]["solos"].as_u64()
+        ),
+        (Some(2), Some(1))
+    );
+    assert_eq!(status["translations"]["markets"], 0);
 
     // The board: best opportunity first, with its depth and one chart point per pair.
     let (_, board) = get_json(&format!("{api}/api/pairs?points=1")).await;
@@ -431,6 +477,22 @@ async fn scans_both_venues_and_serves_the_board() {
     assert_eq!(total("min_profit=100").await, 0);
     assert_eq!(total("min_profit=&max_days=abc").await, 2);
     assert_eq!(total("min_poly_liquidity=6000").await, 1);
+    // Time left: both end years from now; no bound keeps both, an impossible one neither.
+    assert_eq!(total("min_days=30").await, 2);
+    assert_eq!(total("min_days=100000").await, 0);
+    assert_eq!(total("max_days=1").await, 0);
+    // Fixtures: the second pair is a match that kicked off in 2020.
+    assert_eq!(total("matches=all").await, 2);
+    assert_eq!(total("matches=pregame").await, 1);
+    assert_eq!(total("matches=none").await, 1);
+    assert_eq!(
+        (
+            board["rows"][0]["match"].as_bool(),
+            board["rows"][1]["match"].as_bool()
+        ),
+        (Some(false), Some(true))
+    );
+    assert_eq!(board["rows"][1]["in_play"], true);
     let (_, by_days) = get_json(&format!("{api}/api/pairs?sort=days&order=asc")).await;
     assert_eq!(by_days["rows"][0]["id"], 2);
     let (_, paged) = get_json(&format!("{api}/api/pairs?limit=1&offset=1")).await;
@@ -475,9 +537,47 @@ async fn scans_both_venues_and_serves_the_board() {
 
     let (_, titles) = get_json(&format!("{api}/api/titles")).await;
     assert_eq!(titles["titles"]["2"], "Will the second thing happen?");
-    let (_, history) = get_json(&format!("{api}/api/board")).await;
-    assert_eq!(history["points"].as_array().unwrap().len(), 1);
-    assert_eq!(history["points"][0][1], 1);
+
+    // Predict-only markets: a list, a live book and Predict's own history.
+    let (_, solo) = get_json(&format!("{api}/api/solo")).await;
+    assert_eq!(
+        (solo["total"].as_u64(), solo["rows"][0]["id"].as_u64()),
+        (Some(1), Some(3))
+    );
+    assert_eq!(solo["rows"][0]["title"], "Only on Predict");
+    assert_eq!(solo["rows"][0]["predict"]["bid"].as_f64(), Some(0.12));
+    close(&solo["rows"][0]["width"], 0.03, 1e-9);
+    assert_eq!(
+        (
+            solo["summary"]["matching"].as_u64(),
+            solo["summary"]["two_sided"].as_u64()
+        ),
+        (Some(1), Some(1))
+    );
+    let solo_total = async |query: &str| {
+        get_json(&format!("{api}/api/solo?{query}")).await.1["total"]
+            .as_u64()
+            .unwrap()
+    };
+    assert_eq!(solo_total("q=predict").await, 1);
+    assert_eq!(solo_total("q=polymarket").await, 0);
+    assert_eq!(solo_total("max_width=0.01").await, 0);
+    assert_eq!(solo_total("min_predict_volume=1000").await, 0);
+    let (code, book) = get_json(&format!("{api}/api/solo/3")).await;
+    assert_eq!(code, 200);
+    assert_eq!(book["book"]["bids"], json!([[0.12, 60.0], [0.1, 40.0]]));
+    assert_eq!(book["market"]["predict"]["ask"].as_f64(), Some(0.15));
+    // A pair is not a Predict-only market, and the other way round.
+    assert_eq!(get_json(&format!("{api}/api/solo/1")).await.0, 404);
+    assert_eq!(get_json(&format!("{api}/api/pairs/3")).await.0, 404);
+    let (_, series) = get_json(&format!("{api}/api/solo/3/series")).await;
+    assert_eq!(
+        (
+            series["range"].as_str(),
+            series["predict"].as_array().unwrap().len()
+        ),
+        (Some("1d"), 2)
+    );
 
     // The dashboard's own files.
     let http = crate::http::client();
@@ -499,7 +599,15 @@ async fn scans_both_venues_and_serves_the_board() {
     assert!(html.contains("价差雷达"));
     // The policy forbids inline scripts, so the page must not carry any.
     assert!(!html.contains("<script>"));
-    for file in ["app.js", "charts.js", "util.js", "theme.js", "app.css"] {
+    for file in [
+        "app.js",
+        "charts.js",
+        "detail.js",
+        "labels.js",
+        "util.js",
+        "theme.js",
+        "app.css",
+    ] {
         let asset = http
             .get(format!("{api}/assets/{file}"))
             .send()
@@ -533,6 +641,82 @@ async fn scans_both_venues_and_serves_the_board() {
             .unwrap(),
         "ok"
     );
+}
+
+#[tokio::test]
+async fn chinese_titles_are_fetched_served_and_searchable() {
+    let (_venues, config) = start_venues(Some(KEY)).await;
+    let app = App::new(config);
+    app.run_once().await.unwrap();
+    let api = serve(crate::api::router(app.clone())).await;
+
+    // Nothing is translated yet. Asking for Chinese puts what was shown at the front
+    // of the queue, and says how many titles are on their way.
+    let (_, board) = get_json(&format!("{api}/api/pairs?lang=zh")).await;
+    assert_eq!(board["rows"][0]["title_zh"], Value::Null);
+    assert_eq!(board["titles_pending"], 2);
+    assert_eq!(app.translations().waiting(), ["slug-2", "slug-1"]);
+    let catalog = app.catalog().unwrap();
+    let backlog = |now| crate::translate::backlog(&catalog, &app.translations(), now);
+    // Lasting questions first, then Predict-only ones, then single fixtures.
+    assert_eq!(backlog(Instant::now()), ["slug-1", "slug-3", "slug-2"]);
+    // Without the language, nothing is queued.
+    get_json(&format!("{api}/api/solo")).await;
+    assert_eq!(app.translations().waiting().len(), 2);
+    get_json(&format!("{api}/api/solo?lang=zh")).await;
+    assert_eq!(app.translations().waiting()[0], "slug-3");
+
+    // One category has a translation, one has none, one is unknown to Predict.
+    for slug in ["slug-1", "slug-2", "slug-404"] {
+        crate::translate::fetch(&app, slug).await.unwrap();
+    }
+    assert_eq!(app.translations().len(), 1);
+
+    let (_, board) = get_json(&format!("{api}/api/pairs?lang=zh")).await;
+    let row = &board["rows"][0];
+    assert_eq!(
+        (row["title"].as_str(), row["title_zh"].as_str()),
+        (
+            Some("Will the first thing happen?"),
+            Some("第一件事会发生吗？")
+        )
+    );
+    assert_eq!(row["outcomes_zh"], json!(["是", "否"]));
+    assert_eq!(board["rows"][1]["title_zh"], Value::Null);
+    // The second market has no translation to wait for: Predict was asked a moment
+    // ago and had none. Its category is not queued again until some time has passed.
+    assert_eq!(board["titles_pending"], 0);
+    assert_eq!(app.translations().waiting(), ["slug-3"]);
+    assert_eq!(backlog(Instant::now()), ["slug-3"]);
+    let later = Instant::now() + Duration::from_secs(15 * 60);
+    assert_eq!(backlog(later), ["slug-3", "slug-2"]);
+
+    // Search finds a market by either wording.
+    let total = async |query: &str| {
+        get_json(&format!("{api}/api/pairs?{query}")).await.1["total"]
+            .as_u64()
+            .unwrap()
+    };
+    assert_eq!(total("q=%E7%AC%AC%E4%B8%80").await, 1);
+    assert_eq!(total("q=first").await, 1);
+    assert_eq!(total("q=%E7%AC%AC%E4%BA%8C").await, 0);
+
+    let (_, zh) = get_json(&format!("{api}/api/titles?lang=zh")).await;
+    assert_eq!(
+        (zh["titles"]["1"].as_str(), zh["titles"]["2"].as_str()),
+        (
+            Some("第一件事会发生吗？"),
+            Some("Will the second thing happen?")
+        )
+    );
+    assert_eq!(zh["translated"], 1);
+    let (_, en) = get_json(&format!("{api}/api/titles")).await;
+    assert_eq!(en["titles"]["1"], "Will the first thing happen?");
+
+    let (_, detail) = get_json(&format!("{api}/api/pairs/1")).await;
+    assert_eq!(detail["pair"]["title_zh"], "第一件事会发生吗？");
+    let (_, status) = get_json(&format!("{api}/api/status")).await;
+    assert_eq!(status["translations"]["markets"], 1);
 }
 
 #[tokio::test]

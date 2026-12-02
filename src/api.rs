@@ -17,12 +17,13 @@ use tokio::sync::Semaphore;
 use tower_http::compression::CompressionLayer;
 
 use crate::arb::{self, Book, Direction, Fee, Legs, Level, Top};
-use crate::model::{Depth, Group, MIN_COUNTED_PROFIT, Pair, PairState};
+use crate::model::{Depth, Group, MIN_COUNTED_PROFIT, Pair, PairState, Solo};
 use crate::scanner::App;
+use crate::translate::Translated;
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 /// The dashboard's files, compiled into the binary: `(name, content type, body)`.
-const ASSETS: [(&str, &str, &str); 5] = [
+const ASSETS: [(&str, &str, &str); 7] = [
     (
         "app.css",
         "text/css; charset=utf-8",
@@ -30,6 +31,8 @@ const ASSETS: [(&str, &str, &str); 5] = [
     ),
     ("app.js", JAVASCRIPT, include_str!("../web/app.js")),
     ("charts.js", JAVASCRIPT, include_str!("../web/charts.js")),
+    ("detail.js", JAVASCRIPT, include_str!("../web/detail.js")),
+    ("labels.js", JAVASCRIPT, include_str!("../web/labels.js")),
     ("theme.js", JAVASCRIPT, include_str!("../web/theme.js")),
     ("util.js", JAVASCRIPT, include_str!("../web/util.js")),
 ];
@@ -86,6 +89,35 @@ impl Budget {
 }
 
 impl Ctx {
+    /// The Chinese wording of a market someone opened. When there is none yet, its
+    /// category goes to the front of the translation queue.
+    fn translated(&self, market_id: u64, category_slug: &str) -> Option<Arc<Translated>> {
+        let found = self.app.translations().get(market_id).cloned();
+        if found.is_none() && self.app.cfg.translate_titles {
+            self.app
+                .translations_mut()
+                .prioritize([category_slug], Instant::now());
+        }
+        found
+    }
+
+    /// Queues the categories of the untranslated rows a reader of Chinese was just
+    /// shown. Returns how many of those rows have a translation on its way, as
+    /// opposed to none that Predict could give when last asked.
+    fn expect_titles(&self, lang: &Option<String>, untranslated: Vec<&str>) -> usize {
+        if !wants_chinese(lang) || !self.app.cfg.translate_titles {
+            return 0;
+        }
+        let now = Instant::now();
+        let mut translations = self.app.translations_mut();
+        let pending = untranslated
+            .iter()
+            .filter(|slug| translations.due(slug, now))
+            .count();
+        translations.prioritize(untranslated, now);
+        pending
+    }
+
     /// Waits for a slot to call the venues, or refuses when this minute's budget is spent.
     async fn lookup_permit(&self) -> Result<tokio::sync::SemaphorePermit<'_>, ApiFailure> {
         if !self
@@ -126,7 +158,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/pairs", get(pairs))
         .route("/api/pairs/{id}", get(pair_detail))
         .route("/api/pairs/{id}/series", get(pair_series))
-        .route("/api/board", get(board))
+        .route("/api/solo", get(solos))
+        .route("/api/solo/{id}", get(solo_detail))
+        .route("/api/solo/{id}/series", get(solo_series))
         .route("/api/titles", get(titles))
         .layer(CompressionLayer::new())
         .layer(axum::middleware::map_response(security_headers))
@@ -276,9 +310,11 @@ async fn status(State(ctx): State<Ctx>) -> Json<Value> {
             "built_at": c.built_at,
             "complete": c.complete,
             "pairs": c.pairs.len(),
+            "solos": c.solos.len(),
             "predict_open": c.predict_open,
             "linked": c.linked,
         })),
+        "translations": app.cfg.translate_titles.then(|| json!({ "markets": app.translations().len() })),
         "catalog_pages": health.catalog_pages,
         "prices": snapshot.as_ref().map(|s| json!({
             "at": s.at,
@@ -321,6 +357,8 @@ struct PairsQuery {
     /// Least USD a taker can lock in.
     min_profit: Option<String>,
     min_apy: Option<String>,
+    /// Least and most days left until Polymarket's end date.
+    min_days: Option<String>,
     max_days: Option<String>,
     /// Least absolute gap between the two mid prices.
     min_gap: Option<String>,
@@ -335,10 +373,90 @@ struct PairsQuery {
     crossed: Option<String>,
     /// Keep markets whose resolution is under way (hidden by default).
     resolving: Option<String>,
-    /// Keep sports markets whose fixture has started (shown by default).
-    in_play: Option<String>,
+    /// Which single-fixture markets to keep: `all` (the default), `pregame` for
+    /// those not yet kicked off, or `none`.
+    matches: Option<String>,
     /// Also return one point per matching pair for the gap chart.
     points: Option<String>,
+    /// `zh` when the reader wants Chinese titles: untranslated rows are then fetched first.
+    lang: Option<String>,
+}
+
+/// Which single-fixture markets a request keeps.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Fixtures {
+    All,
+    /// Only those that have not kicked off.
+    Pregame,
+    None,
+}
+
+impl Fixtures {
+    fn parse(raw: &Option<String>) -> Fixtures {
+        match raw.as_deref().map(str::trim) {
+            Some("none") => Fixtures::None,
+            Some("pregame") => Fixtures::Pregame,
+            _ => Fixtures::All,
+        }
+    }
+
+    fn keeps(self, pair: &Pair, now_secs: i64) -> bool {
+        match self {
+            Fixtures::All => true,
+            Fixtures::Pregame => !pair.in_play(now_secs),
+            Fixtures::None => !pair.is_match(),
+        }
+    }
+}
+
+/// The words of a search, lower-cased. A title matches when it holds all of them.
+fn search_words(raw: &Option<String>) -> Vec<String> {
+    raw.as_deref()
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// Whether the original title or its translation holds every word.
+fn title_matches(words: &[String], original: &str, translated: Option<&Translated>) -> bool {
+    if words.is_empty() {
+        return true;
+    }
+    let holds = |title: &str| {
+        let title = title.to_lowercase();
+        words.iter().all(|word| title.contains(word.as_str()))
+    };
+    holds(original) || translated.is_some_and(|t| holds(&t.question))
+}
+
+fn wants_chinese(lang: &Option<String>) -> bool {
+    lang.as_deref().is_some_and(|l| l.starts_with("zh"))
+}
+
+/// The page of a list a request asks for: `(offset, limit)`.
+fn page_of(offset: &Option<String>, limit: &Option<String>) -> (usize, usize) {
+    let limit = number(limit)
+        .map_or(DEFAULT_ROWS, |n| n as usize)
+        .clamp(1, MAX_ROWS);
+    (number(offset).map_or(0, |n| n.max(0.0) as usize), limit)
+}
+
+/// Orders by an optional figure: rows without it go last whichever way the rest runs.
+fn by_figure(a: Option<f64>, b: Option<f64>, descending: bool) -> Ordering {
+    match (a, b) {
+        (Some(x), Some(y)) => {
+            let ordering = x.total_cmp(&y);
+            if descending {
+                ordering.reverse()
+            } else {
+                ordering
+            }
+        }
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
 }
 
 fn number(raw: &Option<String>) -> Option<f64> {
@@ -413,13 +531,16 @@ impl<'a> Row<'a> {
         }
     }
 
-    fn json(&self, now_secs: i64) -> Value {
+    fn json(&self, now_secs: i64, translated: Option<&Translated>) -> Value {
         let (pair, state) = (self.pair, self.state);
         json!({
             "id": pair.id,
             "title": pair.question,
+            "title_zh": translated.map(|t| &t.question),
+            "outcomes_zh": translated.and_then(|t| t.outcomes.as_ref()),
             "group": pair.group,
             "resolving": pair.resolving,
+            "match": pair.is_match(),
             "in_play": pair.in_play(now_secs),
             "by_index": !pair.aligned_by_name,
             "end": pair.end_ts,
@@ -486,47 +607,35 @@ async fn pairs(State(ctx): State<Ctx>, Query(query): Query<PairsQuery>) -> Json<
     };
     let now_secs = now_ms() / 1000;
 
-    let words: Vec<String> = query
-        .q
-        .as_deref()
-        .unwrap_or_default()
-        .split_whitespace()
-        .map(str::to_lowercase)
-        .collect();
-    let groups: Option<Vec<Group>> = query
-        .groups
-        .as_deref()
-        .filter(|g| !g.trim().is_empty())
-        .map(|list| {
-            let wanted: Vec<&str> = list.split(',').map(str::trim).collect();
-            Group::ALL
-                .into_iter()
-                .filter(|g| wanted.contains(&g.key()))
-                .collect()
-        });
+    let words = search_words(&query.q);
+    let groups = groups_of(&query.groups);
     let (min_net, min_profit, min_apy) = (
         number(&query.min_net),
         number(&query.min_profit),
         number(&query.min_apy),
     );
-    let (max_days, min_gap, min_maker) = (
-        number(&query.max_days),
+    let (min_days, max_days) = (number(&query.min_days), number(&query.max_days));
+    let (min_gap, min_maker, max_width) = (
         number(&query.min_gap),
         number(&query.min_maker),
+        number(&query.max_width),
     );
-    let max_width = number(&query.max_width);
     let (min_volume, min_liquidity) = (
         number(&query.min_predict_volume),
         number(&query.min_poly_liquidity),
     );
     let (two_sided, crossed) = (flag(&query.two_sided, false), flag(&query.crossed, false));
-    let (show_resolving, show_in_play) =
-        (flag(&query.resolving, false), flag(&query.in_play, true));
-    // A missing figure fails any minimum set on it.
+    let show_resolving = flag(&query.resolving, false);
+    let fixtures = Fixtures::parse(&query.matches);
+    // A missing figure fails any bound set on it.
     let at_least = |value: Option<f64>, min: Option<f64>| {
         min.is_none_or(|min| value.is_some_and(|v| v >= min))
     };
+    let at_most = |value: Option<f64>, max: Option<f64>| {
+        max.is_none_or(|max| value.is_some_and(|v| v <= max + 1e-9))
+    };
 
+    let translations = ctx.app.translations();
     let mut rows: Vec<Row> = snapshot
         .catalog
         .pairs
@@ -534,15 +643,16 @@ async fn pairs(State(ctx): State<Ctx>, Query(query): Query<PairsQuery>) -> Json<
         .zip(&snapshot.states)
         .filter(|(pair, state)| {
             (show_resolving || !pair.resolving)
-                && (show_in_play || !pair.in_play(now_secs))
+                && fixtures.keeps(pair, now_secs)
                 && (!two_sided || state.two_sided())
                 && groups.as_ref().is_none_or(|g| g.contains(&pair.group))
                 && min_volume.is_none_or(|min| pair.predict_volume24h >= min)
                 && min_liquidity.is_none_or(|min| pair.poly_liquidity >= min)
-                && (words.is_empty() || {
-                    let title = pair.question.to_lowercase();
-                    words.iter().all(|word| title.contains(word.as_str()))
-                })
+                && title_matches(
+                    &words,
+                    &pair.question,
+                    translations.get(pair.id).map(Arc::as_ref),
+                )
         })
         .map(|(pair, state)| Row::new(pair, state, now_secs))
         .filter(|row| {
@@ -552,30 +662,17 @@ async fn pairs(State(ctx): State<Ctx>, Query(query): Query<PairsQuery>) -> Json<
                 && at_least(row.apy, min_apy)
                 && at_least(row.gap.map(f64::abs), min_gap)
                 && at_least(row.maker, min_maker)
-                && max_days.is_none_or(|max| row.days.is_some_and(|days| days <= max))
-                && max_width.is_none_or(|max| row.width.is_some_and(|width| width <= max + 1e-9))
+                && at_least(row.days, min_days)
+                && at_most(row.days, max_days)
+                && at_most(row.width, max_width)
         })
         .collect();
 
     let sort = query.sort.as_deref().unwrap_or("profit");
     let descending = query.order.as_deref() != Some("asc");
     rows.sort_by(|a, b| {
-        // Pairs without the figure go last whichever way the rest is ordered.
-        let by_key = match (a.sort_key(sort), b.sort_key(sort)) {
-            (Some(x), Some(y)) => {
-                let ordering = x.total_cmp(&y);
-                if descending {
-                    ordering.reverse()
-                } else {
-                    ordering
-                }
-            }
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (None, None) => Ordering::Equal,
-        };
-        // Then the larger net edge, so an unsortable tail is still in a useful order.
-        by_key
+        by_figure(a.sort_key(sort), b.sort_key(sort), descending)
+            // Then the larger net edge, so an unsortable tail is still in a useful order.
             .then_with(|| {
                 b.net
                     .unwrap_or(f64::MIN)
@@ -619,23 +716,151 @@ async fn pairs(State(ctx): State<Ctx>, Query(query): Query<PairsQuery>) -> Json<
         Vec::new()
     };
 
-    let limit = number(&query.limit)
-        .map_or(DEFAULT_ROWS, |n| n as usize)
-        .clamp(1, MAX_ROWS);
-    let offset = number(&query.offset).map_or(0, |n| n.max(0.0) as usize);
-    let page: Vec<Value> = rows
-        .iter()
-        .skip(offset)
-        .take(limit)
-        .map(|row| row.json(now_secs))
+    let (offset, limit) = page_of(&query.offset, &query.limit);
+    let shown = || rows.iter().skip(offset).take(limit);
+    let page: Vec<Value> = shown()
+        .map(|row| row.json(now_secs, translations.get(row.pair.id).map(Arc::as_ref)))
         .collect();
+    let untranslated: Vec<&str> = shown()
+        .filter(|row| translations.get(row.pair.id).is_none())
+        .map(|row| row.pair.category_slug.as_str())
+        .collect();
+    drop(translations);
+    let titles_pending = ctx.expect_titles(&query.lang, untranslated);
 
     Json(json!({
         "at": snapshot.at,
         "total": rows.len(),
         "offset": offset,
         "rows": page,
+        "titles_pending": titles_pending,
         "points": points,
+        "summary": summary,
+    }))
+}
+
+/// The groups a comma-separated filter names; `None` when it names none.
+fn groups_of(raw: &Option<String>) -> Option<Vec<Group>> {
+    let list = raw.as_deref().filter(|g| !g.trim().is_empty())?;
+    let wanted: Vec<&str> = list.split(',').map(str::trim).collect();
+    Some(
+        Group::ALL
+            .into_iter()
+            .filter(|g| wanted.contains(&g.key()))
+            .collect(),
+    )
+}
+
+/// Query parameters of `GET /api/solo`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct SoloQuery {
+    sort: Option<String>,
+    order: Option<String>,
+    limit: Option<String>,
+    offset: Option<String>,
+    q: Option<String>,
+    groups: Option<String>,
+    min_predict_volume: Option<String>,
+    /// Widest bid-ask spread allowed.
+    max_width: Option<String>,
+    /// Keep only markets quoted on both sides.
+    two_sided: Option<String>,
+    /// Keep the rounds of up/down series (hidden by default: thousands, each alive for minutes).
+    rounds: Option<String>,
+    resolving: Option<String>,
+    lang: Option<String>,
+}
+
+fn solo_json(solo: &Solo, top: &Top, translated: Option<&Translated>) -> Value {
+    json!({
+        "id": solo.id,
+        "title": solo.question,
+        "title_zh": translated.map(|t| &t.question),
+        "outcomes": solo.outcomes,
+        "outcomes_zh": translated.and_then(|t| t.outcomes.as_ref()),
+        "group": solo.group,
+        "variant": solo.variant,
+        "round": solo.round,
+        "resolving": solo.resolving,
+        "predict": venue_json(top, &solo.url, solo.volume24h, solo.liquidity),
+        "width": round_opt(spread(top), 5),
+        "reward": solo.reward_rate,
+    })
+}
+
+/// Markets that only Predict lists, with their top of book.
+async fn solos(State(ctx): State<Ctx>, Query(query): Query<SoloQuery>) -> Json<Value> {
+    let Some(snapshot) = ctx.app.snapshot() else {
+        return Json(json!({ "at": null, "total": 0, "rows": [], "summary": null }));
+    };
+    let words = search_words(&query.q);
+    let groups = groups_of(&query.groups);
+    let (min_volume, max_width) = (number(&query.min_predict_volume), number(&query.max_width));
+    let two_sided = flag(&query.two_sided, false);
+    let (show_rounds, show_resolving) = (flag(&query.rounds, false), flag(&query.resolving, false));
+
+    let translations = ctx.app.translations();
+    let mut rows: Vec<(&Solo, &Top)> = snapshot
+        .catalog
+        .solos
+        .iter()
+        .zip(&snapshot.solo_tops)
+        .filter(|(solo, top)| {
+            (show_rounds || !solo.round)
+                && (show_resolving || !solo.resolving)
+                && (!two_sided || top.two_sided())
+                && groups.as_ref().is_none_or(|g| g.contains(&solo.group))
+                && min_volume.is_none_or(|min| solo.volume24h >= min)
+                && max_width.is_none_or(|max| spread(top).is_some_and(|width| width <= max + 1e-9))
+                && title_matches(
+                    &words,
+                    &solo.question,
+                    translations.get(solo.id).map(Arc::as_ref),
+                )
+        })
+        .collect();
+
+    let sort = query.sort.as_deref().unwrap_or("predict_volume");
+    let descending = query.order.as_deref() != Some("asc");
+    let figure = |(solo, top): &(&Solo, &Top)| match sort {
+        "predict_liquidity" => Some(solo.liquidity),
+        "reward" => solo.reward_rate,
+        "width" => spread(top),
+        "mid" => top.mid(),
+        _ => Some(solo.volume24h),
+    };
+    rows.sort_by(|a, b| {
+        by_figure(figure(a), figure(b), descending)
+            .then_with(|| b.0.volume24h.total_cmp(&a.0.volume24h))
+            .then_with(|| a.0.id.cmp(&b.0.id))
+    });
+
+    let summary = json!({
+        "matching": rows.len(),
+        "two_sided": rows.iter().filter(|(_, top)| top.two_sided()).count(),
+        "rewarded": rows.iter().filter(|(solo, _)| solo.reward_rate.is_some()).count(),
+        "volume24h": round(rows.iter().map(|(solo, _)| solo.volume24h).sum(), 0),
+        "liquidity": round(rows.iter().map(|(solo, _)| solo.liquidity).sum(), 0),
+    });
+    let (offset, limit) = page_of(&query.offset, &query.limit);
+    let shown = || rows.iter().skip(offset).take(limit);
+    let page: Vec<Value> = shown()
+        .map(|(solo, top)| solo_json(solo, top, translations.get(solo.id).map(Arc::as_ref)))
+        .collect();
+    let untranslated: Vec<&str> = shown()
+        .filter(|(solo, _)| translations.get(solo.id).is_none())
+        .map(|(solo, _)| solo.category_slug.as_str())
+        .collect();
+    drop(translations);
+    let titles_pending = ctx.expect_titles(&query.lang, untranslated);
+
+    Json(json!({
+        "at": snapshot.at,
+        "total": rows.len(),
+        "offset": offset,
+        "rows": page,
+        "titles_pending": titles_pending,
         "summary": summary,
     }))
 }
@@ -669,14 +894,13 @@ fn book_json(book: &Book) -> Value {
 
 /// Live order books of one pair, with both directions priced against them.
 async fn pair_detail(State(ctx): State<Ctx>, Path(id): Path<u64>) -> Result<Response, ApiFailure> {
-    let catalog = ctx.app.catalog().ok_or(ApiFailure(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "still loading markets".into(),
-    ))?;
-    let pair = catalog.pairs.iter().find(|p| p.id == id).ok_or(ApiFailure(
-        StatusCode::NOT_FOUND,
-        format!("no matched market with id {id}"),
-    ))?;
+    let catalog = ctx.app.catalog().ok_or_else(loading)?;
+    let pair = catalog.pairs.iter().find(|p| p.id == id).ok_or_else(|| {
+        ApiFailure(
+            StatusCode::NOT_FOUND,
+            format!("no matched market with id {id}"),
+        )
+    })?;
     if let Some(cached) = ctx.details.get(id, DETAIL_TTL) {
         return Ok(json_body(cached));
     }
@@ -688,11 +912,12 @@ async fn pair_detail(State(ctx): State<Ctx>, Path(id): Path<u64>) -> Result<Resp
             ctx.app.poly.book(&pair.poly_token)
         )
     };
-    let (predict, poly) = books.map_err(|e| ApiFailure(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    let (predict, poly) = books.map_err(upstream_failed)?;
 
     let now = now_ms();
     let state = PairState::from_books(pair, &predict, &poly);
     let row = Row::new(pair, &state, now / 1000);
+    let translated = ctx.translated(id, &pair.category_slug);
     let directions: Vec<Value> = [Direction::PredictYes, Direction::PolyYes]
         .into_iter()
         .map(|dir| {
@@ -734,7 +959,7 @@ async fn pair_detail(State(ctx): State<Ctx>, Path(id): Path<u64>) -> Result<Resp
 
     let detail = json!({
         "at": now,
-        "pair": row.json(now / 1000),
+        "pair": row.json(now / 1000, translated.as_deref()),
         "info": {
             "predict_outcomes": pair.predict_outcomes,
             "poly_outcomes": pair.poly_outcomes,
@@ -764,89 +989,197 @@ struct SeriesQuery {
     range: Option<String>,
 }
 
-/// Both venues' own price history of one pair: `1d`, `1w` or `1m` back from now.
+/// A window of price history, `1d`, `1w` or `1m` back from now.
+struct Window {
+    name: &'static str,
+    seconds: i64,
+    /// Predict's bucket size.
+    resolution: &'static str,
+    /// Polymarket's minutes per point.
+    fidelity: u32,
+}
+
+impl Window {
+    fn parse(raw: Option<&str>) -> Window {
+        match raw {
+            Some("1w") => Window {
+                name: "1w",
+                seconds: 7 * 86_400,
+                resolution: "1h",
+                fidelity: 60,
+            },
+            Some("1m") => Window {
+                name: "1m",
+                seconds: 30 * 86_400,
+                resolution: "1h",
+                fidelity: 60,
+            },
+            _ => Window {
+                name: "1d",
+                seconds: 86_400,
+                resolution: "5m",
+                fidelity: 5,
+            },
+        }
+    }
+}
+
+fn series_json(series: &[(i64, f64)]) -> Vec<Value> {
+    series
+        .iter()
+        .map(|(t, p)| json!([t, round(*p, 4)]))
+        .collect()
+}
+
+fn loading() -> ApiFailure {
+    ApiFailure(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "still loading markets".into(),
+    )
+}
+
+fn upstream_failed(error: crate::http::ApiError) -> ApiFailure {
+    ApiFailure(StatusCode::BAD_GATEWAY, error.to_string())
+}
+
+/// Both venues' own price history of one pair.
 async fn pair_series(
     State(ctx): State<Ctx>,
     Path(id): Path<u64>,
     Query(query): Query<SeriesQuery>,
 ) -> Result<Response, ApiFailure> {
-    // (range, seconds back, Predict bucket, Polymarket minutes per point)
-    let (range, span, resolution, fidelity) = match query.range.as_deref() {
-        Some("1w") => ("1w", 7 * 86_400, "1h", 60),
-        Some("1m") => ("1m", 30 * 86_400, "1h", 60),
-        _ => ("1d", 86_400, "5m", 5),
-    };
-    let catalog = ctx.app.catalog().ok_or(ApiFailure(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "still loading markets".into(),
-    ))?;
-    let pair = catalog.pairs.iter().find(|p| p.id == id).ok_or(ApiFailure(
-        StatusCode::NOT_FOUND,
-        format!("no matched market with id {id}"),
-    ))?;
-    if let Some(cached) = ctx.series.get((id, range), SERIES_TTL) {
+    let window = Window::parse(query.range.as_deref());
+    let catalog = ctx.app.catalog().ok_or_else(loading)?;
+    let pair = catalog.pairs.iter().find(|p| p.id == id).ok_or_else(|| {
+        ApiFailure(
+            StatusCode::NOT_FOUND,
+            format!("no matched market with id {id}"),
+        )
+    })?;
+    if let Some(cached) = ctx.series.get((id, window.name), SERIES_TTL) {
         return Ok(json_body(cached));
     }
 
-    let from = now_ms() / 1000 - span;
+    let from = now_ms() / 1000 - window.seconds;
     let fetched = {
         let _permit = ctx.lookup_permit().await?;
         tokio::try_join!(
-            ctx.app.predict.chance_history(pair.id, from, resolution),
-            ctx.app.poly.price_history(&pair.poly_token, from, fidelity)
+            ctx.app
+                .predict
+                .chance_history(pair.id, from, window.resolution),
+            ctx.app
+                .poly
+                .price_history(&pair.poly_token, from, window.fidelity)
         )
     };
-    let (predict, poly) =
-        fetched.map_err(|e| ApiFailure(StatusCode::BAD_GATEWAY, e.to_string()))?;
-    let points = |series: &[(i64, f64)]| -> Vec<Value> {
-        series
-            .iter()
-            .map(|(t, p)| json!([t, round(*p, 4)]))
-            .collect()
-    };
-    let series =
-        json!({ "range": range, "from": from, "predict": points(&predict), "poly": points(&poly) });
-    Ok(json_body(ctx.series.put((id, range), SERIES_TTL, &series)))
+    let (predict, poly) = fetched.map_err(upstream_failed)?;
+    let series = json!({
+        "range": window.name,
+        "from": from,
+        "predict": series_json(&predict),
+        "poly": series_json(&poly),
+    });
+    Ok(json_body(ctx.series.put(
+        (id, window.name),
+        SERIES_TTL,
+        &series,
+    )))
+}
+
+fn find_solo(catalog: &crate::model::Catalog, id: u64) -> Result<&Solo, ApiFailure> {
+    catalog.solos.iter().find(|s| s.id == id).ok_or_else(|| {
+        ApiFailure(
+            StatusCode::NOT_FOUND,
+            format!("no Predict-only market with id {id}"),
+        )
+    })
+}
+
+/// The live order book of one Predict-only market.
+async fn solo_detail(State(ctx): State<Ctx>, Path(id): Path<u64>) -> Result<Response, ApiFailure> {
+    let catalog = ctx.app.catalog().ok_or_else(loading)?;
+    let solo = find_solo(&catalog, id)?;
+    if let Some(cached) = ctx.details.get(id, DETAIL_TTL) {
+        return Ok(json_body(cached));
+    }
+    let book = {
+        let _permit = ctx.lookup_permit().await?;
+        ctx.app.predict.orderbook(id).await
+    }
+    .map_err(upstream_failed)?;
+    let translated = ctx.translated(id, &solo.category_slug);
+    let detail = json!({
+        "at": now_ms(),
+        "market": solo_json(solo, &book.top(), translated.as_deref()),
+        "info": { "fee_bps": solo.fee_bps, "precision": solo.precision },
+        "book": book_json(&book),
+    });
+    Ok(json_body(ctx.details.put(id, DETAIL_TTL, &detail)))
+}
+
+/// Predict's own price history of one Predict-only market.
+async fn solo_series(
+    State(ctx): State<Ctx>,
+    Path(id): Path<u64>,
+    Query(query): Query<SeriesQuery>,
+) -> Result<Response, ApiFailure> {
+    let window = Window::parse(query.range.as_deref());
+    let catalog = ctx.app.catalog().ok_or_else(loading)?;
+    find_solo(&catalog, id)?;
+    if let Some(cached) = ctx.series.get((id, window.name), SERIES_TTL) {
+        return Ok(json_body(cached));
+    }
+    let from = now_ms() / 1000 - window.seconds;
+    let predict = {
+        let _permit = ctx.lookup_permit().await?;
+        ctx.app
+            .predict
+            .chance_history(id, from, window.resolution)
+            .await
+    }
+    .map_err(upstream_failed)?;
+    let series = json!({ "range": window.name, "from": from, "predict": series_json(&predict) });
+    Ok(json_body(ctx.series.put(
+        (id, window.name),
+        SERIES_TTL,
+        &series,
+    )))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct TitlesQuery {
+    lang: Option<String>,
 }
 
 /// The question of every matched market by id, for labelling chart points whose
-/// row is not on the page. It only changes when the catalog is rebuilt, so the
-/// client asks for it by catalog version and may keep it.
-async fn titles(State(ctx): State<Ctx>) -> Response {
+/// row is not on the page; in Chinese where `lang=zh` asks for it and a
+/// translation exists. `translated` counts the translations collected so far, so
+/// the client can tell when asking again is worth it.
+async fn titles(State(ctx): State<Ctx>, Query(query): Query<TitlesQuery>) -> Response {
     let catalog = ctx.app.catalog();
+    let chinese = wants_chinese(&query.lang);
+    let translations = ctx.app.translations();
     let titles: serde_json::Map<String, Value> = catalog
         .iter()
         .flat_map(|c| c.pairs.iter())
-        .map(|pair| (pair.id.to_string(), Value::String(pair.question.clone())))
+        .map(|pair| {
+            let translated = translations.get(pair.id).filter(|_| chinese);
+            let title = translated.map_or(pair.question.as_str(), |t| t.question.as_str());
+            (pair.id.to_string(), Value::String(title.to_string()))
+        })
         .collect();
-    let body = json!({ "version": catalog.map(|c| c.built_at), "titles": titles });
+    let body = json!({
+        "version": catalog.map(|c| c.built_at),
+        "translated": translations.len(),
+        "titles": titles,
+    });
+    drop(translations);
     (
         [(header::CACHE_CONTROL, "private, max-age=600")],
         Json(body),
     )
         .into_response()
-}
-
-/// The board's headline figures over the last day, one point a minute:
-/// `[unix seconds, opportunities, profit, capital, two-sided pairs, pairs]`.
-async fn board(State(ctx): State<Ctx>) -> Json<Value> {
-    let points: Vec<Value> = ctx
-        .app
-        .board_history()
-        .iter()
-        .map(|p| {
-            let t = &p.totals;
-            json!([
-                p.at,
-                t.arbs,
-                round(t.profit, 2),
-                round(t.capital, 2),
-                t.two_sided,
-                t.pairs
-            ])
-        })
-        .collect();
-    Json(json!({ "points": points, "min_counted_profit": MIN_COUNTED_PROFIT }))
 }
 
 #[cfg(test)]

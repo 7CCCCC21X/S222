@@ -41,10 +41,40 @@ Polymarket `POST /prices`（一次 250 个 token）。1.2 万对市场一轮约 
 
 ## 页面上有什么
 
-- **概览卡片**：当前可锁定的机会数、利润合计、需占用本金、最高年化、已配对市场数（附近 24 小时走势）。
+- **四种视图**：吃单套利（按可锁定利润 / 年化排序）、挂单对冲（保本价、挂单空间、Predict 积分奖励）、中间价差，以及 **Predict 独立**（只在 Predict 上有、Polymarket 没有对应的市场）。
+- **筛选**：搜索、分类、比赛盘、到期范围、利润 / 年化 / 成交额等下限。筛选条件保存在网址里，可以直接收藏或分享。
+- **概览卡片**：符合当前筛选的市场数、可锁定的机会数、利润合计、需占用本金、最高年化。卡片、图和列表说的是同一批市场。
 - **价差分布图**：每个点是一个市场，横轴 Polymarket 价格、纵轴 Predict 比它贵多少；扣费后仍可套利的点高亮，悬停看数值，点击看详情。
-- **三种视图的列表**：吃单套利（按可锁定利润 / 年化排序）、挂单对冲（保本价、挂单空间、Predict 积分奖励）、中间价差。支持搜索、分类、利润 / 年化 / 到期天数等筛选，筛选条件保存在网址里。
 - **市场详情**：两个方向的逐项拆解、逐档成交曲线（两条线之间的面积就是利润）、两边实时盘口、两边历史价格、这个机会持续了多久，以及直达两个平台的链接。
+- **中文标题**：右上角切换「中文 / EN」，选择记在浏览器里。
+
+### 过滤比赛盘，优先看远期市场
+
+配上对的市场里大约八成是**单场比赛**的盘口（某场球赛的胜负、让分、大小球、角球数、精确比分，电竞的单局对战等）。
+它们几天内就结算，开赛后价格跳得快，表面上的价差大多转瞬即逝，是列表里主要的噪音。判断依据是 Polymarket 给这类市场标注的开赛时间
+（`gameStartTime`）；赛季冠军、MVP 这类体育远期盘没有开赛时间，不受影响。
+
+| 选项 | 取值 | 默认 |
+| --- | --- | --- |
+| 比赛盘 | 全部隐藏 / 只隐藏进行中的 / 全部显示 | **全部隐藏** |
+| 到期 | 不限 / 7 天以上 / 30 天以上 / 90 天以上 / 7 天以内 / 自定义起止天数 | 不限 |
+
+写这段时，1.27 万对市场在隐藏比赛盘后剩约 2,800 对。想看回全部，把「比赛盘」改成「全部显示」即可。
+
+### Predict 独立市场
+
+Predict 上开放、但没有标注 Polymarket 对应市场的问题（写这段时约 1,900 个）。没有可比的另一边，所以这个视图只列它自己的买卖报价、
+买卖价差、24 小时成交额、流动性和挂单积分，点开能看盘口和历史价格。其中绝大多数是 5 分钟 / 15 分钟 / 一天一期的加密货币涨跌轮次，
+默认不显示（勾「包含涨跌轮次」可以看），剩下约 150 个是真正的独立题目。
+
+### 中文标题
+
+用的是 Predict 官方的翻译接口（`GET /v1/categories/{slug}/translations?languages=zh-CN`），标题和结果名称（是 / 否、球队名）都会翻译。
+Polymarket 没有翻译，两边是同一个问题，所以共用一份。服务启动后在后台逐个事件抓取，正在看的行优先，全部补齐大约需要 6 分钟；
+还没抓到的先显示英文原文。鼠标悬停在标题上、或者点开详情，都能看到英文原文，方便和平台页面核对。搜索时中英文都能匹配。
+
+Predict 对少数市场没有给出可用的翻译（写这段时约 3%，主要是部分电竞对局），这些会一直显示英文。新上市的市场通常稍后才有翻译，
+所以还缺翻译的事件会隔一段时间再问一次（15 分钟、1 小时、4 小时，之后每天一次）。
 
 ## 部署到 Railway
 
@@ -67,12 +97,14 @@ Polymarket `POST /prices`（一次 250 个 token）。1.2 万对市场一轮约 
 | `SCAN_INTERVAL_SECS` | `15` | 行情刷新间隔（5–3600 秒） |
 | `CATALOG_REFRESH_SECS` | `900` | 重建市场配对目录的间隔（60–86400 秒） |
 | `DEPTH_PAIRS_LIMIT` | `300` | 每轮最多为多少个有价差的市场拉完整盘口（10–500） |
+| `TRANSLATE_TITLES` | `true` | 是否抓取 Predict 的中文标题；设为 `false` 可省下这部分请求，页面只显示英文原文 |
 | `PREDICT_API_BASE` | `https://api.predict.fun` | 改成 `https://api-testnet.predict.fun` 可不带 Key 连测试网（价格不是真实市场，仅用于检查部署） |
 | `POLYMARKET_GAMMA_BASE` / `POLYMARKET_CLOB_BASE` | 官方地址 | 一般不用改 |
 | `RUST_LOG` | `info` | 日志级别，例如 `info,spread_radar=debug` |
 
-请求量：默认配置下每轮约 25 次 Predict 报价请求（交易类限额内，约 100 次/分钟）和 50 次 Polymarket 请求；
-目录每 15 分钟翻一遍约 160 页，并会按接口返回的 `RateLimit-*` 响应头自动放慢，新申请的 Key 的默认限额足够用。
+请求量：默认配置下每轮约 30 次 Predict 报价请求（交易类限额内，约 120 次/分钟）和 50 次 Polymarket 请求；
+目录每 15 分钟翻一遍约 160 页，并会按接口返回的 `RateLimit-*` 响应头自动放慢。中文标题每个事件抓一次，
+最多只用普通类限额的四分之一，抓完就停，之后只补新上的市场。新申请的 Key 的默认限额足够用。
 
 ## 本地运行
 
@@ -95,24 +127,29 @@ docker run --rm -p 8080:8080 -e PREDICT_API_KEY=你的Key spread-radar
 
 | 接口 | 说明 |
 | --- | --- |
-| `GET /api/status` | 扫描状态、目录规模、全局汇总 |
-| `GET /api/pairs` | 市场列表。参数：`sort`（`profit` `net` `roi` `apy` `cost` `gap` `maker` `days` `predict_volume` `poly_liquidity` `reward`）、`order`、`limit`、`offset`、`q`、`groups`、`min_profit`、`min_net`、`min_apy`、`min_maker`、`max_width`、`max_days`、`min_predict_volume`、`min_poly_liquidity`、`crossed`、`two_sided`、`resolving`、`in_play`、`points` |
+| `GET /api/status` | 扫描状态、目录规模、全局汇总、已翻译的市场数 |
+| `GET /api/pairs` | 配对市场列表，返回符合条件的行和它们的汇总。参数：`sort`（`profit` `net` `roi` `apy` `cost` `gap` `maker` `days` `predict_volume` `poly_liquidity` `reward`）、`order`、`limit`、`offset`、`q`、`groups`、`matches`（`all` `pregame` `none`，默认 `all`）、`min_days`、`max_days`、`min_profit`、`min_net`、`min_apy`、`min_maker`、`max_width`、`min_predict_volume`、`min_poly_liquidity`、`crossed`、`two_sided`、`resolving`、`points`、`lang` |
 | `GET /api/pairs/{id}` | 单个市场：两边实时盘口、两个方向的逐档成交结果（`id` 为 Predict 市场 ID） |
 | `GET /api/pairs/{id}/series?range=1d\|1w\|1m` | 两边各自的历史价格 |
-| `GET /api/board` | 近 24 小时每分钟的全局汇总 |
+| `GET /api/solo` | Predict 独立市场列表。参数：`sort`（`predict_volume` `predict_liquidity` `reward` `width` `mid`）、`order`、`limit`、`offset`、`q`、`groups`、`min_predict_volume`、`max_width`、`two_sided`、`rounds`、`resolving`、`lang` |
+| `GET /api/solo/{id}` | 单个独立市场的实时盘口 |
+| `GET /api/solo/{id}/series?range=1d\|1w\|1m` | 它的历史价格 |
+| `GET /api/titles?lang=zh` | 全部配对市场的标题（图表悬停用） |
 | `GET /healthz` | 存活检查 |
 
-价格都是 0–1 之间的小数（0.62 即 62¢），金额单位为美元。
+价格都是 0–1 之间的小数（0.62 即 62¢），金额单位为美元。每行同时带英文原文 `title` 和中文 `title_zh`（还没翻译时为 `null`）；
+`lang=zh` 只是告诉服务端优先去抓这些行的翻译。接口本身不带默认筛选，页面上「隐藏比赛盘」的默认值是页面自己加的 `matches=none`。
 
 ## 代码结构
 
 ```
 src/arb.rs         纯计算：手续费、双向净价差、逐档吃单、保本价、结果对齐
-src/predict.rs     Predict REST 客户端（目录、报价、盘口、历史）
+src/predict.rs     Predict REST 客户端（目录、报价、盘口、历史、翻译）
 src/polymarket.rs  Polymarket Gamma + CLOB 客户端
 src/http.rs        公用 HTTP：重试、限流门、容错解析
-src/model.rs       配对、快照、汇总
+src/model.rs       配对、独立市场、快照、汇总
 src/scanner.rs     后台循环：建目录、扫行情、记历史
+src/translate.rs   后台循环：抓中文标题，正在看的优先
 src/api.rs         HTTP 接口与内嵌的前端文件
 src/tests.rs       端到端测试：本地模拟两个平台，把扫描器和接口完整跑一遍
 web/               仪表盘（原生 JS，无构建步骤，编译进二进制）
@@ -126,5 +163,6 @@ web/               仪表盘（原生 JS，无构建步骤，编译进二进制�
 - **两条腿不能原子成交。** 先成交的一边在另一边补上之前是裸露的；价差小、盘口薄的时候尤其要注意。
 - **资金占用。** 本金分别锁在 BNB Chain（USDT）和 Polygon（USDC）上直到结算，很多机会绝对利润不小但年化很低，所以列表里同时给出了年化。
 - **没算进去的成本。** 最小下单量、gas、跨链与出入金、USDT/USDC 汇差都没有计入。
-- **到期日取自 Polymarket 标注**，实际结算可能更早或更晚，年化只是估算。
+- **到期日取自 Polymarket 标注**，实际结算可能更早或更晚，年化只是估算。过了到期日还在交易的市场显示为「待结算」。
+- **中文标题是 Predict 的机器翻译**，个别措辞会有出入，下单前以英文原文和平台上的规则为准。
 - 历史记录只存在内存里，服务重启后从头累计。本项目只读取公开行情，不下单，不构成投资建议。

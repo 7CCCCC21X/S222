@@ -66,11 +66,12 @@ impl Group {
             Group::Sports
         } else if topic("politics") {
             Group::Politics
-        } else if topic("crypto") {
+        } else if topic("crypto") || predict_variant == "CRYPTO_UP_DOWN" {
             Group::Crypto
         } else if topic("economics") {
             Group::Economics
-        } else if topic("finance") {
+        } else if topic("finance") || predict_variant == "UP_DOWN" {
+            // Up/down rounds outside crypto follow stocks, gold and oil.
             Group::Finance
         } else if topic("tech") {
             Group::Tech
@@ -96,6 +97,8 @@ pub struct Pair {
     pub resolving: bool,
     pub neg_risk: bool,
     pub yield_bearing: bool,
+    /// Predict's category for this market: its page there, and the unit translations come in.
+    pub category_slug: String,
     pub predict_url: String,
     /// Names of the two outcomes on Predict. Prices are quoted in the first.
     pub predict_outcomes: [String; 2],
@@ -147,28 +150,20 @@ impl Pair {
         let stats = market.stats.unwrap_or_default();
         Some(Pair {
             id: market.id,
-            question: if market.question.is_empty() {
-                market.title.clone()
-            } else {
-                market.question.clone()
-            },
+            question: display_question(market),
             group: Group::classify(twin.fee_type.as_deref(), &market.market_variant),
             variant: market.market_variant.clone(),
-            resolving: matches!(market.status.as_str(), "PRICE_PROPOSED" | "PRICE_DISPUTED"),
+            resolving: is_resolving(market),
             neg_risk: market.is_neg_risk,
             yield_bearing: market.is_yield_bearing,
-            predict_url: format!("https://predict.fun/market/{}", market.category_slug),
+            category_slug: market.category_slug.clone(),
+            predict_url: predict_url(&market.category_slug),
             predict_outcomes,
             predict_fee_bps: market.fee_rate_bps,
             predict_precision: market.decimal_precision.unwrap_or(2),
             predict_liquidity: stats.total_liquidity_usd,
             predict_volume24h: stats.volume24h_usd,
-            reward_rate: market
-                .rewards
-                .as_ref()
-                .and_then(|r| r.current.as_ref())
-                .map(|period| period.hourly_rate)
-                .filter(|rate| *rate > 0.0),
+            reward_rate: reward_rate(market),
             poly_condition_id: twin.condition_id.clone(),
             poly_question: twin.question.clone(),
             poly_url: twin.url(),
@@ -203,9 +198,82 @@ impl Pair {
         self.end_ts.map(|end| (end - now_secs) as f64 / 86_400.0)
     }
 
+    /// Whether this is a market on a single fixture (a game or a match), as opposed
+    /// to one on a season, a tournament or anything outside sports.
+    pub fn is_match(&self) -> bool {
+        self.game_start_ts.is_some()
+    }
+
     /// Whether the fixture a sports market is about has kicked off.
     pub fn in_play(&self, now_secs: i64) -> bool {
         self.game_start_ts.is_some_and(|start| start <= now_secs)
+    }
+}
+
+fn predict_url(category_slug: &str) -> String {
+    format!("https://predict.fun/market/{category_slug}")
+}
+
+fn display_question(market: &Market) -> String {
+    if market.question.is_empty() {
+        market.title.clone()
+    } else {
+        market.question.clone()
+    }
+}
+
+/// An outcome has been proposed on Predict and resolution is under way.
+fn is_resolving(market: &Market) -> bool {
+    matches!(market.status.as_str(), "PRICE_PROPOSED" | "PRICE_DISPUTED")
+}
+
+/// Reward points per hour, while a reward period runs.
+fn reward_rate(market: &Market) -> Option<f64> {
+    let period = market.rewards.as_ref()?.current.as_ref()?;
+    Some(period.hourly_rate).filter(|rate| *rate > 0.0)
+}
+
+/// A market that only Predict lists: nothing to compare it with, but a book to quote on.
+#[derive(Debug, Clone)]
+pub struct Solo {
+    /// Predict market id.
+    pub id: u64,
+    pub question: String,
+    pub group: Group,
+    pub variant: String,
+    /// One round of a recurring up/down series, alive for minutes to a day.
+    pub round: bool,
+    pub resolving: bool,
+    pub category_slug: String,
+    pub url: String,
+    pub outcomes: [String; 2],
+    pub fee_bps: f64,
+    pub precision: u8,
+    pub liquidity: f64,
+    pub volume24h: f64,
+    pub reward_rate: Option<f64>,
+}
+
+impl Solo {
+    /// `None` when the market is not a plain two-outcome one.
+    pub fn build(market: &Market) -> Option<Solo> {
+        let stats = market.stats.unwrap_or_default();
+        Some(Solo {
+            id: market.id,
+            question: display_question(market),
+            group: Group::classify(None, &market.market_variant),
+            round: market.series_slug.is_some() || market.market_variant.ends_with("UP_DOWN"),
+            variant: market.market_variant.clone(),
+            resolving: is_resolving(market),
+            category_slug: market.category_slug.clone(),
+            url: predict_url(&market.category_slug),
+            outcomes: market.outcome_names()?,
+            fee_bps: market.fee_rate_bps,
+            precision: market.decimal_precision.unwrap_or(2),
+            liquidity: stats.total_liquidity_usd,
+            volume24h: stats.volume24h_usd,
+            reward_rate: reward_rate(market),
+        })
     }
 }
 
@@ -213,6 +281,8 @@ impl Pair {
 #[derive(Debug, Default)]
 pub struct Catalog {
     pub pairs: Vec<Pair>,
+    /// Markets open on Predict with no Polymarket twin.
+    pub solos: Vec<Solo>,
     /// When this catalog was built, in unix milliseconds.
     pub built_at: i64,
     /// `false` while the very first listing is still being paged through.
@@ -318,6 +388,8 @@ pub struct Snapshot {
     pub catalog: Arc<Catalog>,
     /// One state per pair, in the catalog's order.
     pub states: Vec<PairState>,
+    /// Best bid and ask of each Predict-only market, in the catalog's order.
+    pub solo_tops: Vec<Top>,
     pub totals: Totals,
     /// How long the scan took.
     pub took_ms: u64,
@@ -432,6 +504,8 @@ mod tests {
             pair.in_play(pair.game_start_ts.unwrap())
                 && !pair.in_play(pair.game_start_ts.unwrap() - 1)
         );
+        // A kick-off time is what marks a single-fixture market.
+        assert!(pair.is_match() && !sample_pair().is_match());
         assert_eq!(
             pair.poly_fee(),
             Fee::Polymarket {
@@ -460,6 +534,45 @@ mod tests {
     }
 
     #[test]
+    fn predict_only_markets_become_solos() {
+        let round = market(serde_json::json!({
+            "id": 7, "question": "Bitcoin Up or Down - December 2, 10:30PM-10:45PM ET", "status": "REGISTERED",
+            "marketVariant": "CRYPTO_UP_DOWN", "seriesSlug": "btc-updown-15m", "categorySlug": "btc-updown-15m-1796268600",
+            "feeRateBps": 200, "decimalPrecision": 2,
+            "outcomes": [{"name": "Down", "indexSet": 2}, {"name": "Up", "indexSet": 1}],
+            "stats": {"totalLiquidityUsd": 2318.44, "volume24hUsd": 409.49},
+            "rewards": {"current": {"hourlyRate": 3000}}
+        }));
+        let solo = Solo::build(&round).unwrap();
+        assert_eq!((solo.id, solo.group, solo.round), (7, Group::Crypto, true));
+        assert_eq!(solo.outcomes, ["Up".to_string(), "Down".to_string()]);
+        assert_eq!(
+            solo.url,
+            "https://predict.fun/market/btc-updown-15m-1796268600"
+        );
+        assert_eq!((solo.volume24h, solo.reward_rate), (409.49, Some(3000.0)));
+
+        let question = market(serde_json::json!({
+            "id": 8, "title": "6-10", "question": "", "status": "PRICE_DISPUTED", "marketVariant": "TWEET_COUNT",
+            "outcomes": [{"name": "Yes", "indexSet": 1}, {"name": "No", "indexSet": 2}]
+        }));
+        let solo = Solo::build(&question).unwrap();
+        assert_eq!(
+            (
+                solo.question.as_str(),
+                solo.group,
+                solo.round,
+                solo.resolving
+            ),
+            ("6-10", Group::Other, false, true)
+        );
+        assert_eq!(solo.reward_rate, None);
+
+        let broken = market(serde_json::json!({"id": 9, "outcomes": []}));
+        assert!(Solo::build(&broken).is_none());
+    }
+
+    #[test]
     fn groups_follow_the_fee_schedule_name() {
         assert_eq!(
             Group::classify(Some("politics_elections_fees"), "DEFAULT"),
@@ -480,6 +593,8 @@ mod tests {
         assert_eq!(Group::classify(None, "SPORTS_NBA"), Group::Sports);
         assert_eq!(Group::classify(Some("zero_fees"), "DEFAULT"), Group::Other);
         assert_eq!(Group::classify(None, "DEFAULT"), Group::Other);
+        assert_eq!(Group::classify(None, "CRYPTO_UP_DOWN"), Group::Crypto);
+        assert_eq!(Group::classify(None, "UP_DOWN"), Group::Finance);
         for group in Group::ALL {
             assert_eq!(serde_json::to_value(group).unwrap(), group.key());
         }

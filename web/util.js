@@ -75,7 +75,8 @@ export function usdCompact(value) {
   if (abs >= 1e6) return `$${trimZeros((value / 1e6).toFixed(2))}M`;
   if (abs >= 1e4) return `$${trimZeros((value / 1e3).toFixed(abs >= 1e5 ? 0 : 1))}K`;
   if (abs >= 1000) return `$${Math.round(value).toLocaleString("en-US")}`;
-  return `$${trimZeros(value.toFixed(2))}`;
+  // Whole dollars stay bare; anything else keeps its cents ("$488.10", not "$488.1").
+  return Number.isInteger(value) ? `$${value}` : `$${value.toFixed(2)}`;
 }
 
 /** A ratio as a percentage: 0.0042 -> "0.42%". */

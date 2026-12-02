@@ -65,6 +65,8 @@ pub struct Market {
     pub decimal_precision: Option<u8>,
     #[serde(default, deserialize_with = "nullable")]
     pub market_variant: String,
+    /// The recurring up/down series this market is a round of, such as `btc-updown-5m`.
+    pub series_slug: Option<String>,
     pub stats: Option<Stats>,
     pub rewards: Option<Rewards>,
 }
@@ -113,6 +115,107 @@ impl Market {
         };
         Some([name(1)?, name(2)?])
     }
+}
+
+/// A market's wording in another language, from Predict's own translations.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Translation {
+    pub market_id: u64,
+    /// The full question. Absent where Predict only translated the short label.
+    pub question: Option<String>,
+    /// The market's short label within its category, such as a team or a line.
+    pub label: Option<String>,
+    /// Names of the two outcomes, the one the book is priced in first.
+    pub outcomes: Option<[String; 2]>,
+}
+
+/// The translations of one category: its own title and its markets.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CategoryTranslation {
+    pub title: Option<String>,
+    pub markets: Vec<Translation>,
+}
+
+#[derive(Deserialize)]
+struct RawTranslations {
+    #[serde(default, deserialize_with = "nullable")]
+    translations: HashMap<String, RawCategoryTranslation>,
+}
+
+#[derive(Deserialize)]
+struct RawCategoryTranslation {
+    category: Option<RawCategoryFields>,
+    #[serde(default, deserialize_with = "nullable")]
+    markets: Vec<RawMarketTranslation>,
+}
+
+#[derive(Deserialize)]
+struct RawCategoryFields {
+    title: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawMarketTranslation {
+    id: u64,
+    title: Option<String>,
+    question: Option<String>,
+    #[serde(default, deserialize_with = "nullable")]
+    outcomes: Vec<RawOutcomeTranslation>,
+}
+
+#[derive(Deserialize)]
+struct RawOutcomeTranslation {
+    /// Matches the outcome's `indexSet`.
+    #[serde(default, deserialize_with = "nullable")]
+    index: u32,
+    #[serde(default, deserialize_with = "nullable")]
+    name: String,
+}
+
+impl RawCategoryTranslation {
+    fn into_translation(self) -> CategoryTranslation {
+        let text = |value: Option<String>| {
+            value
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        CategoryTranslation {
+            title: text(self.category.and_then(|c| c.title)),
+            markets: self
+                .markets
+                .into_iter()
+                .map(|market| {
+                    let name = |index| {
+                        text(
+                            market
+                                .outcomes
+                                .iter()
+                                .find(|o| o.index == index)
+                                .map(|o| o.name.clone()),
+                        )
+                    };
+                    Translation {
+                        market_id: market.id,
+                        outcomes: name(1).zip(name(2)).map(|(first, second)| [first, second]),
+                        question: text(market.question),
+                        label: text(market.title),
+                    }
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Percent-encodes everything but unreserved characters, for use as one path segment.
+fn path_segment(raw: &str) -> String {
+    raw.bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                char::from(byte).to_string()
+            }
+            other => format!("%{other:02X}"),
+        })
+        .collect()
 }
 
 /// One page of `GET /v1/markets`.
@@ -238,6 +341,29 @@ impl PredictClient {
     pub async fn catalog_pace(&self) -> Duration {
         let per_minute = self.general.limit().await.unwrap_or(240).max(1);
         Duration::from_secs_f64(60.0 / (f64::from(per_minute) * 0.4))
+    }
+
+    /// How long to leave between translation requests: a quarter of the per-minute
+    /// budget at most, so that fetching titles never crowds out the scanner.
+    pub async fn translation_pace(&self) -> Duration {
+        let per_minute = self.general.limit().await.unwrap_or(240).max(1);
+        Duration::from_secs_f64(60.0 / (f64::from(per_minute) * 0.25))
+    }
+
+    /// Predict's translation of a category and its markets into `language` (a code
+    /// from `GET /v1/languages`, such as `zh-CN`). `None` when there is none yet.
+    pub async fn category_translation(
+        &self,
+        slug: &str,
+        language: &str,
+    ) -> Result<Option<CategoryTranslation>, ApiError> {
+        let path = format!("/categories/{}/translations", path_segment(slug));
+        let query = [("languages", language.to_string())];
+        let mut raw: RawTranslations = self.fetch(&self.general, &path, &query).await?;
+        Ok(raw
+            .translations
+            .remove(language)
+            .map(RawCategoryTranslation::into_translation))
     }
 
     /// Best bid and ask of each market that has a live book. Markets without one are absent.
@@ -383,6 +509,56 @@ mod tests {
         assert!(sparse.question.is_empty() && sparse.polymarket_condition_ids.is_empty());
         assert_eq!(sparse.outcome_names(), None);
         assert!(sparse.rewards.as_ref().unwrap().current.is_none());
+    }
+
+    #[test]
+    fn decodes_a_category_translation() {
+        let json = r#"{"translations":{"zh-CN":{"category":{"shortTitle":null,"title":"2026年美联储会进行多少次降息？"},"markets":[
+          {"description":"","id":12743,"outcomes":[{"index":2,"name":"否"},{"index":1,"name":"是"}],"question":"2026年美联储会降息1次吗？","title":"1次 (25个基点)"},
+          {"id":9,"outcomes":[{"index":1,"name":"BTF"}],"question":null,"title":"比赛获胜者"},
+          {"id":10,"outcomes":null,"question":"  ","title":null}
+        ]}}}"#;
+        let mut raw: RawTranslations = serde_json::from_str(json).unwrap();
+        let category = raw.translations.remove("zh-CN").unwrap().into_translation();
+        assert_eq!(
+            category.title.as_deref(),
+            Some("2026年美联储会进行多少次降息？")
+        );
+        assert_eq!(
+            category.markets[0],
+            Translation {
+                market_id: 12743,
+                question: Some("2026年美联储会降息1次吗？".into()),
+                label: Some("1次 (25个基点)".into()),
+                outcomes: Some(["是".into(), "否".into()]),
+            }
+        );
+        // Only a label, and one outcome short of a pair.
+        assert_eq!(
+            (
+                category.markets[1].question.as_deref(),
+                category.markets[1].label.as_deref()
+            ),
+            (None, Some("比赛获胜者"))
+        );
+        assert_eq!(category.markets[1].outcomes, None);
+        // Blank strings count as missing.
+        assert_eq!(
+            (&category.markets[2].question, &category.markets[2].label),
+            (&None, &None)
+        );
+        // A language without translations is simply absent.
+        let empty: RawTranslations = serde_json::from_str(r#"{"translations":{}}"#).unwrap();
+        assert!(empty.translations.is_empty());
+    }
+
+    #[test]
+    fn path_segments_are_escaped() {
+        assert_eq!(
+            path_segment("btc-updown-5m-1796238300"),
+            "btc-updown-5m-1796238300"
+        );
+        assert_eq!(path_segment("a/b?c d"), "a%2Fb%3Fc%20d");
     }
 
     #[test]

@@ -1,0 +1,81 @@
+// Names, the reader's title language, and the tags shown beside a market.
+
+import { h } from "./util.js";
+
+export const GROUPS = {
+  sports: "体育",
+  esports: "电竞",
+  politics: "政治",
+  crypto: "加密",
+  economics: "经济",
+  finance: "金融",
+  tech: "科技",
+  culture: "文化",
+  weather: "天气",
+  other: "其他",
+};
+
+export const VENUES = { predict: "Predict", poly: "Polymarket" };
+
+/** A coloured dot that keys text to a venue. */
+export const venueKey = (venue) => h("i", { class: `key ${venue}` });
+
+// ── title language ─────────────────────────────────────────────────────────
+
+const STORAGE_KEY = "titleLang";
+
+function savedLanguage() {
+  try {
+    return localStorage.getItem(STORAGE_KEY) === "en" ? "en" : "zh";
+  } catch {
+    return "zh";
+  }
+}
+
+let current = savedLanguage();
+
+/** `"zh"` for Predict's Chinese translations where they exist, `"en"` for the original wording. */
+export const language = () => current;
+
+export function setLanguage(next) {
+  current = next === "en" ? "en" : "zh";
+  try {
+    localStorage.setItem(STORAGE_KEY, current);
+  } catch {
+    // Private browsing: the choice lasts for this visit.
+  }
+}
+
+/** Whether a row's title is shown in translation. */
+export const isTranslated = (row) => current === "zh" && Boolean(row.title_zh);
+
+/** The title to show: translated when the reader wants Chinese and a translation exists. */
+export const titleOf = (row) => (isTranslated(row) ? row.title_zh : row.title);
+
+/** The wording not shown, for a tooltip or a second line; `null` when there is only one. */
+export const otherTitleOf = (row) => (isTranslated(row) ? row.title : null);
+
+/**
+ * Names of a market's two outcomes, the one its book is priced in first. Pairs
+ * carry one pair of names per venue; the translation is shared, since both
+ * venues ask the same question.
+ */
+export function outcomesOf(row, venue = "predict") {
+  if (current === "zh" && row.outcomes_zh) return row.outcomes_zh;
+  return Array.isArray(row.outcomes) ? row.outcomes : row.outcomes[venue];
+}
+
+// ── tags ───────────────────────────────────────────────────────────────────
+
+const tag = (label, title, warn) => h("span", { class: warn ? "tag warn" : "tag", title }, label);
+
+/** The small labels under a market's title: its topic and anything to be careful about. */
+export function tagsOf(row) {
+  const tags = [tag(GROUPS[row.group] ?? row.group)];
+  if (row.round) tags.push(tag("涨跌轮次", "滚动开盘的涨跌盘，每期只存活几分钟到一天"));
+  if (row.in_play) tags.push(tag("● 进行中", "比赛已经开始，价格跳动快，价差多为瞬时", true));
+  else if (row.match) tags.push(tag("单场比赛", "一场比赛的市场，赛后很快结算"));
+  if (row.resolving) tags.push(tag("⚑ 结算中", "Predict 上已有结果被提议，正在结算流程中", true));
+  if (row.by_index) tags.push(tag("按顺序对齐", "两边的结果名称写法不同，按顺序对应。下单前请自行核对方向"));
+  return tags;
+}
