@@ -3,7 +3,8 @@
 //! Two loops run side by side. The catalog loop pages through Predict's open
 //! markets and looks each linked one up on Polymarket. The price loop reads the
 //! top of both books for every pair, then the full books of the pairs that cross.
-//! A third, in `translate`, collects Chinese titles.
+//! A third, in `translate`, collects Chinese titles, and a fourth, in `depth`,
+//! keeps the full order books of everything quoted.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -14,6 +15,7 @@ use tokio::task::JoinHandle;
 
 use crate::arb::Top;
 use crate::config::Config;
+use crate::depth::{self, Depths, Venue};
 use crate::http::ApiError;
 use crate::model::{Catalog, Pair, PairState, Snapshot, Solo};
 use crate::polymarket::PolyClient;
@@ -38,6 +40,7 @@ pub struct App {
     health: Mutex<Health>,
     history: Mutex<History>,
     translations: RwLock<Translations>,
+    depths: RwLock<Depths>,
     /// Wakes the price loop when a complete catalog has just been published.
     catalog_ready: Notify,
 }
@@ -82,6 +85,7 @@ impl App {
             health: Mutex::default(),
             history: Mutex::default(),
             translations: RwLock::default(),
+            depths: RwLock::default(),
             catalog_ready: Notify::new(),
         })
     }
@@ -121,6 +125,15 @@ impl App {
         self.translations.write().expect("translations lock")
     }
 
+    /// The order books kept between scans.
+    pub fn depths(&self) -> RwLockReadGuard<'_, Depths> {
+        self.depths.read().expect("depths lock")
+    }
+
+    pub fn depths_mut(&self) -> RwLockWriteGuard<'_, Depths> {
+        self.depths.write().expect("depths lock")
+    }
+
     pub fn pair_history(&self, id: u64) -> Vec<EdgePoint> {
         let history = self.history.lock().expect("history lock");
         history
@@ -143,6 +156,9 @@ impl App {
         tokio::spawn(price_loop(self.clone()));
         if self.cfg.translate_titles {
             tokio::spawn(translate::run(self.clone()));
+        }
+        if let Some(round) = self.cfg.depth_interval {
+            tokio::spawn(depth::run(self.clone(), round));
         }
     }
 }
@@ -393,13 +409,18 @@ async fn scan(app: &App, catalog: Arc<Catalog>) -> Result<Snapshot, ApiError> {
             app.poly.books(&focus_tokens)
         ) {
             Ok((predict_books, poly_books)) => {
+                // These books are as fresh as books get: keep them for sized quotes too.
+                let mut depths = app.depths_mut();
                 for &i in &crossing {
                     let pair = &pairs[i];
-                    // A pair whose book is missing on either side keeps its top-of-book state.
-                    if let (Some(predict), Some(poly)) = (
+                    let (predict, poly) = (
                         predict_books.get(&pair.id),
                         poly_books.get(&pair.poly_token),
-                    ) {
+                    );
+                    depths.store(Venue::Predict, pair.id, predict, at);
+                    depths.store(Venue::Poly, pair.id, poly, at);
+                    // A pair whose book is missing on either side keeps its top-of-book state.
+                    if let (Some(predict), Some(poly)) = (predict, poly) {
                         states[i] = PairState::from_books(pair, predict, poly);
                     }
                 }

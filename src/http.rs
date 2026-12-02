@@ -139,6 +139,14 @@ impl RateGate {
     pub async fn limit(&self) -> Option<u32> {
         self.state.lock().await.limit
     }
+
+    /// The part of the current window's budget that is left, from 0 to 1. `None`
+    /// until the venue has reported one, and once that window has turned over.
+    pub async fn headroom(&self) -> Option<f64> {
+        let state = self.state.lock().await;
+        let (limit, left, resets_at) = (state.limit?, state.remaining?, state.resets_at?);
+        (Instant::now() < resets_at && limit > 0).then(|| f64::from(left) / f64::from(limit))
+    }
 }
 
 /// A few hundred milliseconds of spread so parallel retries do not land together.
@@ -394,6 +402,14 @@ mod tests {
         // Responses without rate limit headers leave the gate as it was.
         gate.observe(&HeaderMap::new()).await;
         assert_eq!(gate.limit().await, Some(240));
+
+        // How much of the window is left is known until the window turns over.
+        assert_eq!(RateGate::default().headroom().await, None);
+        headers.insert("ratelimit-remaining", "60".parse().unwrap());
+        gate.observe(&headers).await;
+        assert_eq!(gate.headroom().await, Some(0.25));
+        tokio::time::sleep(Duration::from_secs(31)).await;
+        assert_eq!(gate.headroom().await, None);
     }
 
     #[test]

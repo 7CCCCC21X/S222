@@ -42,7 +42,7 @@ Polymarket `POST /prices`（一次 250 个 token）。1.2 万对市场一轮约 
 ## 页面上有什么
 
 - **四种视图**：吃单套利（按可锁定利润 / 年化排序）、挂单对冲（保本价、挂单空间）、中间价差，以及 **Predict 独立**（只在 Predict 上有、Polymarket 没有对应的市场）。每个视图都有可排序的「积分 PP/时」一列。
-- **筛选**：搜索、分类、比赛盘、到期范围、只看积分已激活、每小时积分下限、利润 / 年化 / 成交额等下限。筛选条件保存在网址里，可以直接收藏或分享。
+- **筛选**：搜索、分类、比赛盘、到期范围、只看积分已激活、每小时积分下限、最小份额（过滤灰尘单）、利润 / 年化 / 成交额等下限。筛选条件保存在网址里，可以直接收藏或分享。
 - **概览卡片**：符合当前筛选的市场数、可锁定的机会数、利润合计、需占用本金、最高年化。卡片、图和列表说的是同一批市场。
 - **价差分布图**：每个点是一个市场，横轴 Polymarket 价格、纵轴 Predict 比它贵多少；扣费后仍可套利的点高亮，悬停看数值，点击看详情。
 - **市场详情**：两个方向的逐项拆解、逐档成交曲线（两条线之间的面积就是利润）、两边实时盘口、两边历史价格、这个机会持续了多久，以及直达两个平台的链接。
@@ -66,6 +66,32 @@ Polymarket `POST /prices`（一次 250 个 token）。1.2 万对市场一轮约 
 Predict 上开放、但没有标注 Polymarket 对应市场的问题（写这段时约 1,900 个）。没有可比的另一边，所以这个视图只列它自己的买卖报价、
 买卖价差、24 小时成交额、流动性和挂单积分，点开能看盘口和历史价格。其中绝大多数是 5 分钟 / 15 分钟 / 一天一期的加密货币涨跌轮次，
 默认不显示（勾「包含涨跌轮次」可以看），剩下约 150 个是真正的独立题目。
+
+### 按份额报价，过滤灰尘单
+
+盘口第一档常常只挂着几份。这样的价格谁也成交不了多少，却会让价差、套利和挂单空间看起来存在：
+写这段时，Predict 上有双边报价的市场里 27% 的买一或卖一不到 100 份，第一档有正价差的约 140 个市场里有 50 个能锁定的不到 100 份。
+
+在「份额 ≥」里填一个数 N，所有报价都改成**一次至少能成交 N 份的那个价格**：从第一档往下累计挂单量，加到 N 份的那一档才算数，
+前面不够量的零碎挂单被跳过。被跳过的第一档写在报价下面，悬停能看到它的份数。
+
+| 受影响的 | 填了 N 之后 |
+| --- | --- |
+| 两边的买 / 卖报价、中间价、买卖价差 | 取累计到 N 份的那一档；哪一边凑不够 N 份，那一边就没有报价 |
+| 净价差、中间价差、挂买 / 挂卖保本价、挂单空间 | 按上面的报价重算 |
+| 可锁定利润、可锁定机会 | 逐档吃单的结果不变，但能锁定的份数不足 N 的不再算作机会 |
+| 积分是否计分 | 不变：仍按盘口实际的第一档判断，那是 Predict 自己的规则 |
+
+小单凑起来够 N 份也算数（三笔 40 份能成交 100 份），所以这不是简单地丢掉小于 N 的挂单。
+
+这需要两边的完整盘口，由后台定期读取并保留每边前 24 档：长期市场每轮读一次（默认 60 秒，`DEPTH_REFRESH_SECS`），
+比赛盘和涨跌轮次数量多、看得少，用剩下的额度轮转，几分钟一遍。因此按份额的报价比第一档行情稍旧，规则是：
+
+- 第一档本身就够 N 份时（Predict 的报价接口带份数），直接用最新的第一档，不依赖旧盘口；
+- 否则用最近读到的盘口往下找，但不会比当前第一档更优；超过 10 分钟没读到的盘口不再使用，那一边显示没有报价；
+- 第一档有正价差的市场每轮扫描都会读最新盘口，所以套利数字始终是新的。
+
+服务刚启动的头几分钟盘口还没读全，页面会提示读到了多少。
 
 ### Predict 积分（PP）
 
@@ -130,13 +156,20 @@ Predict 对少数市场没有给出可用的翻译（写这段时约 3%，主要
 | `CATALOG_REFRESH_SECS` | `900` | 重建市场配对目录的间隔（60–86400 秒） |
 | `DEPTH_PAIRS_LIMIT` | `300` | 每轮最多为多少个有价差的市场拉完整盘口（10–500） |
 | `TRANSLATE_TITLES` | `true` | 是否抓取 Predict 的中文标题；设为 `false` 可省下这部分请求，页面只显示英文原文 |
+| `DEPTH_REFRESH_SECS` | `60` | 后台读取完整盘口的间隔（15–3600 秒），供「份额 ≥」使用；设为 `0` 不读，页面上也不再出现这个选项 |
 | `PREDICT_API_BASE` | `https://api.predict.fun` | 改成 `https://api-testnet.predict.fun` 可不带 Key 连测试网（价格不是真实市场，仅用于检查部署） |
 | `POLYMARKET_GAMMA_BASE` / `POLYMARKET_CLOB_BASE` | 官方地址 | 一般不用改 |
 | `RUST_LOG` | `info` | 日志级别，例如 `info,spread_radar=debug` |
 
 请求量：默认配置下每轮约 30 次 Predict 报价请求（交易类限额内，约 120 次/分钟）和 50 次 Polymarket 请求；
 目录每 15 分钟翻一遍约 160 页，并会按接口返回的 `RateLimit-*` 响应头自动放慢。中文标题每个事件抓一次，
-最多只用普通类限额的四分之一，抓完就停，之后只补新上的市场。新申请的 Key 的默认限额足够用。
+最多只用普通类限额的四分之一，抓完就停，之后只补新上的市场。
+
+完整盘口的读取同样最多用普通类限额的四分之一（默认限额下每分钟约 60 次请求，每次 100 个市场），
+限额剩余不足三成时会先把比赛盘那部分让给行情扫描和目录；Polymarket 那边每分钟约 12 次请求。
+实测（约 1.4 万个有报价的市场）：读盘口这部分每分钟约 2.7 MB 下行、一天约 4 GB，内存多用约 70 MB；
+不读盘口时整个服务每分钟约 4.6 MB。嫌多可以把 `DEPTH_REFRESH_SECS` 调大（300 秒约为五分之一），或设为 `0` 关闭。
+新申请的 Key 的默认限额足够用。
 
 ## 本地运行
 
@@ -160,10 +193,10 @@ docker run --rm -p 8080:8080 -e PREDICT_API_KEY=你的Key spread-radar
 | 接口 | 说明 |
 | --- | --- |
 | `GET /api/status` | 扫描状态、目录规模、全局汇总、已翻译的市场数 |
-| `GET /api/pairs` | 配对市场列表，返回符合条件的行和它们的汇总。参数：`sort`（`profit` `net` `roi` `apy` `cost` `gap` `maker` `days` `predict_volume` `poly_liquidity` `reward`）、`order`、`limit`、`offset`、`q`、`groups`、`matches`（`all` `pregame` `none`，默认 `all`）、`min_days`、`max_days`、`min_profit`、`min_net`、`min_apy`、`min_maker`、`max_width`、`min_predict_volume`、`min_poly_liquidity`、`rewarded`、`min_reward`、`crossed`、`two_sided`、`resolving`、`points`、`lang` |
+| `GET /api/pairs` | 配对市场列表，返回符合条件的行和它们的汇总。参数：`sort`（`profit` `net` `roi` `apy` `cost` `gap` `maker` `days` `predict_volume` `poly_liquidity` `reward`）、`order`、`limit`、`offset`、`q`、`groups`、`matches`（`all` `pregame` `none`，默认 `all`）、`min_days`、`max_days`、`min_profit`、`min_net`、`min_apy`、`min_maker`、`max_width`、`min_predict_volume`、`min_poly_liquidity`、`rewarded`、`min_reward`、`min_shares`、`crossed`、`two_sided`、`resolving`、`points`、`lang` |
 | `GET /api/pairs/{id}` | 单个市场：两边实时盘口、两个方向的逐档成交结果（`id` 为 Predict 市场 ID） |
 | `GET /api/pairs/{id}/series?range=1d\|1w\|1m` | 两边各自的历史价格 |
-| `GET /api/solo` | Predict 独立市场列表。参数：`sort`（`predict_volume` `predict_liquidity` `reward` `width` `mid`）、`order`、`limit`、`offset`、`q`、`groups`、`min_predict_volume`、`max_width`、`rewarded`、`min_reward`、`two_sided`、`rounds`、`resolving`、`lang` |
+| `GET /api/solo` | Predict 独立市场列表。参数：`sort`（`predict_volume` `predict_liquidity` `reward` `width` `mid`）、`order`、`limit`、`offset`、`q`、`groups`、`min_predict_volume`、`max_width`、`rewarded`、`min_reward`、`min_shares`、`two_sided`、`rounds`、`resolving`、`lang` |
 | `GET /api/solo/{id}` | 单个独立市场的实时盘口 |
 | `GET /api/solo/{id}/series?range=1d\|1w\|1m` | 它的历史价格 |
 | `GET /api/titles?lang=zh` | 全部配对市场的标题（图表悬停用） |
@@ -176,6 +209,11 @@ docker run --rm -p 8080:8080 -e PREDICT_API_KEY=你的Key spread-radar
 
 `q` 是搜索：空格分开的词要全部出现在市场的问题（中英文）、事件标题或事件代号里；其中的 `predict.fun` / `polymarket.com` 网址按路径末段的事件或市场代号精确匹配。
 带 `q` 时，`found` 是搜索本身找到的数量（不计其他筛选），`elsewhere` 是另一类市场里符合同一搜索的数量。
+
+`min_shares=N`（两个列表和两个详情接口都支持）按一次至少成交 N 份来报价：每个 venue 的 `bid` / `ask` 变成累计到 N 份的那一档，
+`bid_size` / `ask_size` 是到那一档为止的累计份数，被跳过的第一档放在 `top` 里（没有跳过时为 `null`）；
+`edge`、`gap`、`hedge` 随之重算，`depth` 只在可锁定份数不少于 N 时保留。响应里的 `min_shares` 是实际生效的值。
+`/api/status` 的 `depth` 给出已读到的盘口数、应读的市场数和读取间隔。
 
 每行同时带英文原文 `title` 和中文 `title_zh`（还没翻译时为 `null`）；
 `lang=zh` 只是告诉服务端优先去抓这些行的翻译。接口本身不带默认筛选，页面上「隐藏比赛盘」的默认值是页面自己加的 `matches=none`。
@@ -190,6 +228,7 @@ src/http.rs        公用 HTTP：重试、限流门、容错解析
 src/model.rs       配对、独立市场、快照、汇总
 src/scanner.rs     后台循环：建目录、扫行情、记历史
 src/translate.rs   后台循环：抓中文标题，正在看的优先
+src/depth.rs       后台循环：读两边的完整盘口；按份额报价
 src/api.rs         HTTP 接口与内嵌的前端文件
 src/tests.rs       端到端测试：本地模拟两个平台，把扫描器和接口完整跑一遍
 web/               仪表盘（原生 JS，无构建步骤，编译进二进制）

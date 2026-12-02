@@ -68,6 +68,45 @@ impl Book {
             ask_size: self.asks.first().map(|l| l.size),
         }
     }
+
+    /// The bid and ask someone trading `shares` at once should go by: on each
+    /// side, the price of the level at which the size resting from the best level
+    /// down adds up to that many shares, with the size resting up to there. An
+    /// order too small to fill that on its own (dust at the top of the book)
+    /// therefore does not set the price. A side that never holds that many
+    /// shares has no quote.
+    pub fn top_at(&self, shares: f64) -> Top {
+        let (bid, ask) = (reach(&self.bids, shares), reach(&self.asks, shares));
+        Top {
+            bid: bid.map(|l| l.price),
+            bid_size: bid.map(|l| l.size),
+            ask: ask.map(|l| l.price),
+            ask_size: ask.map(|l| l.size),
+        }
+    }
+
+    /// The same book with at most `levels` levels a side, in no more memory
+    /// than those take: thousands of these are kept between scans.
+    pub fn shortened(mut self, levels: usize) -> Book {
+        for side in [&mut self.bids, &mut self.asks] {
+            side.truncate(levels);
+            side.shrink_to_fit();
+        }
+        self
+    }
+}
+
+/// The level at which the sizes of `levels`, best first, add up to `shares`:
+/// its price, and the size resting from the best level down to it.
+fn reach(levels: &[Level], shares: f64) -> Option<Level> {
+    let mut resting = 0.0;
+    levels.iter().find_map(|level| {
+        resting += level.size;
+        (resting + EPS >= shares).then_some(Level {
+            price: level.price,
+            size: resting,
+        })
+    })
 }
 
 /// `1 - price`, rounded so that binary floating point does not leak into prices
@@ -435,6 +474,47 @@ mod tests {
             ask: Some(ask),
             ask_size: None,
         }
+    }
+
+    #[test]
+    fn a_quote_for_a_size_looks_past_dust_at_the_top() {
+        // Three shares offered at 4.2 cents, two at 4.3, then a real order at 9.
+        let book = Book::new(
+            vec![lv(0.004, 5.0), lv(0.003, 40.0), lv(0.002, 800.0)],
+            vec![lv(0.09, 500.0), lv(0.042, 3.0), lv(0.043, 2.0)],
+        );
+        assert_eq!(
+            book.top(),
+            Top {
+                bid: Some(0.004),
+                bid_size: Some(5.0),
+                ask: Some(0.042),
+                ask_size: Some(3.0),
+            }
+        );
+        // For a hundred shares the dust does not count: the price is where a
+        // hundred can be had, and the size is what rests up to there.
+        assert_eq!(
+            book.top_at(100.0),
+            Top {
+                bid: Some(0.002),
+                bid_size: Some(845.0),
+                ask: Some(0.09),
+                ask_size: Some(505.0),
+            }
+        );
+        // Small orders that add up to the size do set the price.
+        assert_eq!(book.top_at(45.0).bid, Some(0.003));
+        assert_eq!(book.top_at(5.0).ask, Some(0.043));
+        // No size asked for is the plain top of the book.
+        assert_eq!(book.top_at(0.0), book.top());
+        // A side that never holds that many shares has no quote for them.
+        let deep = book.top_at(600.0);
+        assert_eq!((deep.bid, deep.ask), (Some(0.002), None));
+        assert_eq!(Book::default().top_at(1.0), Top::default());
+        // Shortening keeps the best levels of each side.
+        let short = book.shortened(1);
+        assert_eq!((short.bids.len(), short.asks[0].price), (1, 0.042));
     }
 
     #[test]

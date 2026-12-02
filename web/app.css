@@ -793,6 +793,29 @@ table.pairs {
   white-space: normal;
 }
 
+/* The widest view has eleven columns: on a laptop they sit closer together. */
+@media (max-width: 1439px) {
+  .pairs th,
+  .pairs td {
+    padding-left: 8px;
+    padding-right: 8px;
+  }
+
+  .pairs th:first-child,
+  .pairs td:first-child {
+    padding-left: 20px;
+  }
+
+  .pairs th:last-child,
+  .pairs td:last-child {
+    padding-right: 20px;
+  }
+
+  .pairs td.market {
+    min-width: 210px;
+  }
+}
+
 .market .title[lang="zh"] {
   line-height: 1.45;
 }

@@ -2,7 +2,7 @@
 
 import { $, h, cents, signedCents, usd, usdWhole, usdCompact, pct, count, daysLeft, ago, debounce } from "./util.js";
 import { GapChart } from "./charts.js";
-import { GROUPS, VENUES, venueKey, language, setLanguage, isTranslated, titleOf, otherTitleOf, outcomesOf, tagsOf, rewardTerms, rewardNote, rewardNext } from "./labels.js";
+import { GROUPS, VENUES, venueKey, language, setLanguage, isTranslated, titleOf, otherTitleOf, outcomesOf, tagsOf, rewardTerms, rewardNote, rewardNext, passedOverNote } from "./labels.js";
 import { setupDrawer, openDrawer, openMarket, refreshDrawer } from "./detail.js";
 
 const PAGE = 100;
@@ -31,6 +31,8 @@ const DEFAULTS = {
   minLiquidity: "",
   // Least Predict Points an hour of the reward period running on the market.
   minReward: "",
+  // Quote every market for at least this many shares at once, past any dust.
+  minShares: "",
   crossed: false,
   twoSided: false,
   // Only markets with a reward period running.
@@ -54,6 +56,7 @@ const INPUTS = {
   minVolume: "#f-min-volume",
   minLiquidity: "#f-min-liquidity",
   minReward: "#f-min-reward",
+  minShares: "#f-min-shares",
 };
 const CHECKS = { crossed: "#f-crossed", twoSided: "#f-two-sided", rewarded: "#f-rewarded", resolving: "#f-resolving", rounds: "#f-rounds" };
 
@@ -63,7 +66,10 @@ const text = (value, cls) => h("span", { class: cls }, value);
 const none = () => text("—", "muted");
 
 function quotesCell(venue) {
-  return [cents(venue.bid), h("span", { class: "muted" }, " / "), cents(venue.ask)];
+  const quote = [cents(venue.bid), h("span", { class: "muted" }, " / "), cents(venue.ask)];
+  // Quoted for a size: say which top of book was too small to count.
+  if (!venue.top) return quote;
+  return h("span", { title: passedOverNote(venue.top, sizing()) }, quote, h("span", { class: "cell-sub" }, `第一档 ${cents(venue.top.bid)} / ${cents(venue.top.ask)}`));
 }
 
 function signedCell(value, sub) {
@@ -95,7 +101,9 @@ function rewardCell(row) {
   if (!reward && !next) return none();
   const lines = [];
   if (reward?.counting === false) {
-    lines.push(h("span", { class: "cell-sub warn" }, `⚠ 现价差 ${cents(row.predict.ask - row.predict.bid)}，超过 ${cents(reward.max_spread)}`));
+    // Rewards are judged on the top of the book as it stands, whatever size the row is quoted for.
+    const book = row.predict.top ?? row.predict;
+    lines.push(h("span", { class: "cell-sub warn" }, `⚠ 现价差 ${cents(book.ask - book.bid)}，超过 ${cents(reward.max_spread)}`));
   } else if (reward && rewardTerms(reward)) {
     lines.push(h("span", { class: "cell-sub" }, rewardTerms(reward)));
   }
@@ -132,7 +140,7 @@ const COLUMNS = {
   predictVolume: { label: "Predict 24h", sub: "成交额", sort: "predict_volume", cell: (r) => usdWhole(r.predict.volume24h) },
   predictLiquidity: { label: "Predict", sub: "流动性", sort: "predict_liquidity", cell: (r) => usdWhole(r.predict.liquidity) },
   polyLiquidity: { label: "Polymarket", sub: "流动性", sort: "poly_liquidity", cell: (r) => usdWhole(r.poly.liquidity) },
-  reward: { label: "积分 PP/时", sub: "Predict 挂单奖励 · 计分条件", sort: "reward", cell: rewardCell },
+  reward: { label: "积分 PP/时", sub: "挂单奖励 · 计分条件", sort: "reward", cell: rewardCell },
   predictMid: { label: "Predict", sub: "中间价", venue: "predict", cell: (r) => cents(r.predict.mid) },
   polyMid: { label: "Polymarket", sub: "中间价", venue: "poly", cell: (r) => cents(r.poly.mid) },
   gap: { label: "中间价差", sub: "Predict − Polymarket", sort: "gap", cell: (r) => text(signedCents(r.gap), r.gap == null ? "muted" : "") },
@@ -173,6 +181,11 @@ let titlesKey = null;
 let pollTimer = null;
 
 const isSolo = () => filters.mode === "solo";
+/** The size quotes are asked for, in shares; 0 for the plain top of each book. */
+const sizing = () => {
+  const shares = Number.parseFloat(filters.minShares);
+  return status?.depth && shares > 0 ? shares : 0;
+};
 const sortKey = () => filters.sort || MODES[filters.mode].sort;
 
 /** Filters live in the URL fragment, so a view can be bookmarked or shared. */
@@ -226,6 +239,7 @@ function listRequest() {
   if (filters.resolving) params.set("resolving", "1");
   if (filters.rewarded) params.set("rewarded", "1");
   number("minReward", "min_reward");
+  if (sizing() > 0) params.set("min_shares", String(sizing()));
 
   if (isSolo()) {
     number("minVolume", "min_predict_volume");
@@ -343,6 +357,8 @@ function renderStatus() {
   else setStatus("error", s.state === "needs_key" ? "未配置 API Key" : "API Key 无效");
   // Without translations (TRANSLATE_TITLES=false) there is no language to choose.
   $("#lang").hidden = !s.translations;
+  // Quotes by size need the order books a server may be set not to keep.
+  $("#f-min-shares-field").hidden = !s.depth;
 
   const errors = [s.errors.catalog, s.errors.prices].filter(Boolean);
   const code = (value) => h("code", null, value);
@@ -461,7 +477,7 @@ const WIDEST = { matches: "all", resolving: true, rounds: true, minMaker: "", ma
 function searchNote() {
   const keptOut = (data.found ?? 0) - data.total;
   if (!(keptOut > 0)) return null;
-  const everything = change({ ...DEFAULTS, ...WIDEST, mode: filters.mode, q: filters.q });
+  const everything = change({ ...DEFAULTS, ...WIDEST, mode: filters.mode, q: filters.q, minShares: filters.minShares });
   return { text: `这个搜索共找到 ${count(data.found)} 个，另外 ${count(keptOut)} 个被其他筛选条件挡住`, label: "全部显示", action: everything };
 }
 
@@ -548,7 +564,8 @@ function emptyMessage() {
 
 function renderTable() {
   const mode = MODES[filters.mode];
-  $("#table-sub").textContent = mode.note;
+  const sized = dataMode === filters.mode && data.min_shares > 0;
+  $("#table-sub").textContent = sized ? `${mode.note} 报价按一次至少成交 ${count(data.min_shares)} 份计算，不够量的零碎挂单不算。` : mode.note;
   $("#pairs thead").replaceChildren(h("tr", null, h("th", { scope: "col" }, "市场"), mode.columns.map(headerCell)));
   // While a new view's rows are on their way, the old view's cannot fill these columns.
   const rows = dataMode === filters.mode ? data.rows : [];
@@ -578,6 +595,9 @@ function renderTable() {
   if (summary?.rewarded > 0 && !wantsPoints()) notes.push(`其中 ${count(summary.rewarded)} 个积分已激活，合计 ${count(summary.reward_rate)} PP/时`);
   // Titles the server is about to fetch; those Predict has no translation for stay in English.
   if (language() === "zh" && rows.length > 0 && data.titles_pending > 0) notes.push("部分中文标题还在抓取，稍后自动补上");
+  // Quotes by size come from order books read in the background, a few thousand a minute.
+  const depth = status?.depth;
+  if (sized && depth && depth.books < depth.wanted * 0.98) notes.push(`盘口还在读取（${count(depth.books)} / ${count(depth.wanted)}），没读到的市场暂时没有按份额的报价`);
   const footer = [notes.join(" · ")];
   // What is not on the list although it might be looked for, each with a way to get to it.
   const pointers = current && summary ? [searchNote() ?? hiddenNote(summary), elsewhereNote()] : [];
@@ -714,6 +734,8 @@ document.addEventListener("visibilitychange", () => {
 
 setupDrawer({
   getJSON,
+  // The drawer quotes its live books for the size the list is quoted for.
+  query: () => (sizing() > 0 ? `?min_shares=${sizing()}` : ""),
   onToggle: () => {
     if (data) renderTable();
   },

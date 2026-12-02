@@ -355,6 +355,7 @@ async fn start_venues(key: Option<&str>) -> (Arc<Venues>, Config) {
         scan_interval: Duration::from_secs(15),
         catalog_interval: Duration::from_secs(900),
         depth_limit: 50,
+        depth_interval: Some(Duration::from_secs(60)),
         // The tests fetch translations themselves, where they need them.
         translate_titles: true,
     };
@@ -870,6 +871,173 @@ async fn predict_points_can_be_filtered_and_summed() {
     assert_eq!(detail["market"]["reward_next"]["rate"], 3000.0);
     let (_, detail) = get_json(&format!("{api}/api/pairs/1")).await;
     assert_eq!(detail["pair"]["reward"], Value::Null);
+}
+
+#[tokio::test]
+async fn quotes_for_a_size_look_past_small_orders() {
+    let (_venues, config) = start_venues(Some(KEY)).await;
+    let app = App::new(config);
+    app.run_once().await.unwrap();
+    let api = serve(crate::api::router(app.clone())).await;
+    let pairs = async |query: &str| {
+        get_json(&format!(
+            "{api}/api/pairs?sort=predict_volume&order=asc&{query}"
+        ))
+        .await
+        .1
+    };
+    let (_, status) = get_json(&format!("{api}/api/status")).await;
+    // The scan kept the books of the pair that crossed; nothing else has been read yet.
+    assert_eq!(status["depth"]["books"], 1);
+    assert_eq!(status["depth"]["interval_secs"], 60);
+
+    // As scanned: the first pair crosses at the top of both books for 196 shares.
+    let plain = pairs("").await;
+    let first = &plain["rows"][0];
+    assert_eq!(
+        (first["id"].as_u64(), plain["min_shares"].clone()),
+        (Some(1), Value::Null)
+    );
+    assert_eq!(first["predict"]["ask"].as_f64(), Some(0.32));
+    assert_eq!(first["predict"]["top"], Value::Null);
+    close(&first["depth"]["shares"], 196.0, 1e-6);
+
+    // A hundred shares are there at the top of every book: nothing changes.
+    let hundred = pairs("min_shares=100").await;
+    assert_eq!(hundred["min_shares"].as_f64(), Some(100.0));
+    let first = &hundred["rows"][0];
+    assert_eq!(
+        (
+            first["predict"]["ask"].as_f64(),
+            first["poly"]["bid"].as_f64()
+        ),
+        (Some(0.32), Some(0.36))
+    );
+    assert_eq!(
+        (
+            first["predict"]["top"].clone(),
+            first["poly"]["top"].clone()
+        ),
+        (Value::Null, Value::Null)
+    );
+    assert!(first["depth"].is_object() && first["edge"]["net"].as_f64().unwrap() > 0.0);
+    assert_eq!(hundred["summary"]["arbs"], 1);
+
+    // 250 are not. On Predict the offer of 200 at 32 cents is passed over for the
+    // one behind it; on Polymarket 250 can only be sold down to 34. At those
+    // prices nothing crosses, and what crossed was too small to count.
+    let more = pairs("min_shares=250").await;
+    let first = &more["rows"][0];
+    assert_eq!(
+        (
+            first["predict"]["bid"].as_f64(),
+            first["predict"]["ask"].as_f64(),
+            first["predict"]["ask_size"].as_f64()
+        ),
+        (Some(0.30), Some(0.35), Some(500.0))
+    );
+    assert_eq!(
+        first["predict"]["top"],
+        json!({ "bid": 0.30, "bid_size": 500.0, "ask": 0.32, "ask_size": 200.0 })
+    );
+    assert_eq!(
+        (
+            first["poly"]["bid"].as_f64(),
+            first["poly"]["bid_size"].as_f64(),
+            first["poly"]["ask"].as_f64()
+        ),
+        (Some(0.34), Some(250.0), Some(0.37))
+    );
+    assert_eq!(first["poly"]["top"]["bid"].as_f64(), Some(0.36));
+    assert!(first["edge"]["net"].as_f64().unwrap() < 0.0);
+    assert_eq!(first["depth"], Value::Null);
+    assert_eq!(
+        (
+            more["summary"]["arbs"].as_u64(),
+            more["summary"]["crossed"].as_u64()
+        ),
+        (Some(0), Some(0))
+    );
+    assert_eq!(pairs("min_shares=250&crossed=1").await["total"], 0);
+    assert_eq!(pairs("crossed=1").await["total"], 1);
+    // The break-even prices of a maker follow: hedging 250 shares means selling down to 34.
+    assert!(
+        first["hedge"]["bid_max"].as_f64().unwrap()
+            < plain["rows"][0]["hedge"]["bid_max"].as_f64().unwrap()
+    );
+
+    // The second pair did not cross, so its Polymarket book has not been read:
+    // prices without sizes cannot vouch for any number of shares.
+    let second = &pairs("min_shares=50").await["rows"][1];
+    assert_eq!(
+        (second["id"].as_u64(), second["predict"]["bid"].as_f64()),
+        (Some(2), Some(0.50))
+    );
+    assert_eq!(
+        (second["poly"]["bid"].clone(), second["poly"]["ask"].clone()),
+        (Value::Null, Value::Null)
+    );
+
+    // A sweep reads every book, and the quotes follow.
+    crate::depth::sweep_once(&app).await;
+    let (_, status) = get_json(&format!("{api}/api/status")).await;
+    assert_eq!(status["depth"]["books"], 3);
+    let second = &pairs("min_shares=50").await["rows"][1];
+    assert_eq!(
+        (
+            second["poly"]["bid"].as_f64(),
+            second["poly"]["ask"].as_f64()
+        ),
+        (Some(0.50), Some(0.51))
+    );
+    // More than a book holds has no quote on that side, and so no two-sided market.
+    let deep = pairs("min_shares=1000").await;
+    assert_eq!(
+        (
+            deep["rows"][0]["predict"]["bid"].clone(),
+            deep["rows"][0]["predict"]["ask"].clone()
+        ),
+        (Value::Null, Value::Null)
+    );
+    assert_eq!(pairs("min_shares=1000&two_sided=1").await["total"], 0);
+    assert_eq!(pairs("two_sided=1").await["total"], 2);
+
+    // The market only Predict lists: 80 shares can be sold through two bids, but only 70 are offered.
+    let (_, solo) = get_json(&format!("{api}/api/solo?min_shares=80")).await;
+    let row = &solo["rows"][0];
+    assert_eq!(
+        (
+            row["predict"]["bid"].as_f64(),
+            row["predict"]["bid_size"].as_f64(),
+            row["predict"]["ask"].clone(),
+            row["width"].clone()
+        ),
+        (Some(0.10), Some(100.0), Value::Null, Value::Null)
+    );
+    assert_eq!(
+        row["predict"]["top"],
+        json!({ "bid": 0.12, "bid_size": 60.0, "ask": 0.15, "ask_size": 70.0 })
+    );
+    // Rewards are judged on the book as it stands, which is three cents wide.
+    assert_eq!(row["reward"]["counting"], false);
+    assert_eq!(solo["min_shares"].as_f64(), Some(80.0));
+
+    // The detail views quote their live books for the same size.
+    let (_, detail) = get_json(&format!("{api}/api/pairs/1?min_shares=250")).await;
+    assert_eq!(detail["pair"]["predict"]["ask"].as_f64(), Some(0.35));
+    assert_eq!(detail["pair"]["depth"], Value::Null);
+    // ...while still showing everything the books hold.
+    assert_eq!(detail["books"]["predict"]["asks"][0], json!([0.32, 200.0]));
+    let (_, detail) = get_json(&format!("{api}/api/pairs/1")).await;
+    assert!(detail["pair"]["depth"].is_object());
+    let (_, detail) = get_json(&format!("{api}/api/solo/3?min_shares=80")).await;
+    assert_eq!(detail["market"]["predict"]["bid"].as_f64(), Some(0.10));
+    // Nonsense for a size asks for nothing.
+    assert_eq!(pairs("min_shares=-5").await["min_shares"], Value::Null);
+    assert_eq!(
+        pairs("min_shares=abc").await["rows"][0]["predict"]["ask"].as_f64(),
+        Some(0.32)
+    );
 }
 
 #[tokio::test]

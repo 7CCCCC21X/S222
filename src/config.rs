@@ -22,6 +22,9 @@ pub struct Config {
     pub depth_limit: usize,
     /// Whether to collect Predict's Chinese translations of market titles.
     pub translate_titles: bool,
+    /// How often the full order books of the markets on the board are read, for
+    /// quotes that look past dust. `None` leaves them unread.
+    pub depth_interval: Option<Duration>,
 }
 
 impl Config {
@@ -44,6 +47,9 @@ impl Config {
             ),
             depth_limit: parsed("DEPTH_PAIRS_LIMIT", 300).clamp(10, 500),
             translate_titles: !switched_off(var("TRANSLATE_TITLES").as_deref()),
+            depth_interval: Some(parsed("DEPTH_REFRESH_SECS", 60))
+                .filter(|secs| *secs > 0)
+                .map(|secs: u64| Duration::from_secs(secs.clamp(15, 3600))),
         }
     }
 

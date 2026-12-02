@@ -4,7 +4,7 @@
 
 import { $, h, cents, signedCents, usd, usdWhole, usdCompact, pct, count, daysLeft, dateTime, dateTimeYear, clock, monthDay, niceTicks, timeTicks } from "./util.js";
 import { SeriesChart, timeReadout } from "./charts.js";
-import { GROUPS, VENUES, venueKey, venueUrl, titleOf, otherTitleOf, outcomesOf, tagsOf, rewardTerms, rewardState, rewardNext } from "./labels.js";
+import { GROUPS, VENUES, venueKey, venueUrl, titleOf, otherTitleOf, outcomesOf, tagsOf, rewardTerms, rewardState, rewardNext, passedOverNote } from "./labels.js";
 
 const RANGES = { "1d": "1 天", "1w": "1 周", "1m": "1 月" };
 /** Price levels shown on each side of a book. */
@@ -15,6 +15,8 @@ let getJSON = null;
 let onToggle = () => {};
 /** Finds the table row of a market, for returning focus to it. */
 let rowOf = () => null;
+/** The query the list's settings add to a detail request, such as the size to quote for. */
+let detailQuery = () => "";
 
 const endpoint = () => (drawer.kind === "solo" ? `/api/solo/${drawer.id}` : `/api/pairs/${drawer.id}`);
 
@@ -25,6 +27,7 @@ export function setupDrawer(options) {
   getJSON = options.getJSON;
   onToggle = options.onToggle;
   rowOf = options.rowOf;
+  detailQuery = options.query;
   $("#drawer-close").addEventListener("click", closeDrawer);
   $("#scrim").addEventListener("click", closeDrawer);
   document.addEventListener("keydown", (event) => {
@@ -76,7 +79,7 @@ export function refreshDrawer() {
 async function loadDetail() {
   const id = drawer.id;
   try {
-    const detail = await getJSON(endpoint());
+    const detail = await getJSON(endpoint() + detailQuery());
     if (drawer.id !== id) return;
     drawer.detail = detail;
     render();
@@ -124,12 +127,19 @@ function renderHeader(market, venues) {
 
 /** The best bid and ask of one venue, with the sizes resting there. */
 function quoteTile(venue, quote, outcome) {
+  const shares = drawer.detail.min_shares;
+  // Quoted for a size, the sizes are what rests down to the quoted level.
+  const sizes = shares > 0 ? `到这一档累计：买 ${count(quote.bid_size)} 份 · 卖 ${count(quote.ask_size)} 份` : `买一 ${count(quote.bid_size)} 份 · 卖一 ${count(quote.ask_size)} 份`;
+  const passedOver = quote.top
+    ? h("div", { class: "meta num", title: passedOverNote(quote.top, shares) }, `第一档 ${cents(quote.top.bid)} / ${cents(quote.top.ask)} 不足 ${count(shares)} 份，已跳过`)
+    : null;
   return h(
     "div",
     { class: "quote" },
-    h("div", { class: "name" }, venueKey(venue), `${VENUES[venue]} · ${outcome}`),
+    h("div", { class: "name" }, venueKey(venue), `${VENUES[venue]} · ${outcome}${shares > 0 ? ` · 按 ${count(shares)} 份` : ""}`),
     h("div", { class: "px num" }, cents(quote.bid), h("small", null, " 买 / "), cents(quote.ask), h("small", null, " 卖")),
-    h("div", { class: "meta num" }, `买一 ${count(quote.bid_size)} 份 · 卖一 ${count(quote.ask_size)} 份`),
+    h("div", { class: "meta num" }, sizes),
+    passedOver,
   );
 }
 
@@ -249,13 +259,18 @@ function renderPair() {
   const [yesName, noName] = [names[yesVenue][0], names[noVenue][1]];
   const fill = direction.fill;
   const locked = fill.profit > 0;
-  parts.verdict.className = locked ? "verdict good" : "verdict";
+  // With a least size set, an opportunity smaller than it is one made of dust.
+  const shares = drawer.detail.min_shares;
+  const tooSmall = locked && shares > 0 && fill.shares < shares;
+  parts.verdict.className = locked && !tooSmall ? "verdict good" : "verdict";
   parts.verdict.replaceChildren(
-    locked
-      ? `✓ 现在可锁定 ${usd(fill.profit)}：投入 ${usd(fill.cost)}，收益率 ${pct(fill.roi)}${fill.apy == null ? "" : `，年化 ${pct(fill.apy)}`}`
-      : direction.net == null
-        ? "✕ 这个方向有一条腿没有报价，无法成交"
-        : `✕ 这个方向现在没有价差：第一档扣费后每份 ${signedCents(direction.net)}`,
+    tooSmall
+      ? `✕ 这个方向只能锁定 ${count(fill.shares, 1)} 份（${usd(fill.profit)}），不足设定的 ${count(shares)} 份`
+      : locked
+        ? `✓ 现在可锁定 ${usd(fill.profit)}：投入 ${usd(fill.cost)}，收益率 ${pct(fill.roi)}${fill.apy == null ? "" : `，年化 ${pct(fill.apy)}`}`
+        : direction.net == null
+          ? "✕ 这个方向有一条腿没有报价，无法成交"
+          : `✕ 这个方向现在没有价差：第一档扣费后每份 ${signedCents(direction.net)}`,
   );
   const row = (label, value, cls) => h("div", { class: cls ? `plan-row ${cls}` : "plan-row" }, h("span", null, label), h("b", null, value));
   const legRow = (venue, outcome, price, fee) =>

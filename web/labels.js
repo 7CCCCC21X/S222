@@ -75,6 +75,18 @@ export function venueUrl(market, venue) {
   return url.replace("//predict.fun/market/", "//predict.fun/zh-cn/market/");
 }
 
+// ── quotes by size ─────────────────────────────────────────────────────────
+
+/**
+ * The top of a book that a quote for `shares` passed over, spelled out for a
+ * tooltip. Polymarket's top comes without sizes.
+ */
+export function passedOverNote(top, shares) {
+  const side = (label, price, size) => (price == null ? null : `${label} ${cents(price)}${size == null ? "" : ` × ${count(size, size < 100 ? 1 : 0)} 份`}`);
+  const sides = [side("买", top.bid, top.bid_size), side("卖", top.ask, top.ask_size)].filter(Boolean);
+  return `盘口第一档：${sides.join("，")}。\n凑不够 ${count(shares)} 份，报价取往下累计到 ${count(shares)} 份的那一档。`;
+}
+
 // ── Predict Points ─────────────────────────────────────────────────────────
 
 /** What a resting order needs to earn points on a market, in a few words: "价差 ≤ 6¢ · ≥ 100 份". */

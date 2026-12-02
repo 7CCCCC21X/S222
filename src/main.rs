@@ -4,6 +4,7 @@
 mod api;
 mod arb;
 mod config;
+mod depth;
 mod http;
 mod model;
 mod polymarket;

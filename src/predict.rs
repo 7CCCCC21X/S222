@@ -370,6 +370,20 @@ impl PredictClient {
         Duration::from_secs_f64(60.0 / (f64::from(per_minute) * 0.4))
     }
 
+    /// Requests a minute Predict allows on its general routes, the order books
+    /// of many markets at once among them.
+    pub async fn general_limit(&self) -> u32 {
+        self.general.limit().await.unwrap_or(240)
+    }
+
+    /// Whether less than `share` of this minute's budget for those routes is left.
+    pub async fn general_budget_below(&self, share: f64) -> bool {
+        self.general
+            .headroom()
+            .await
+            .is_some_and(|left| left < share)
+    }
+
     /// How long to leave between translation requests: a quarter of the per-minute
     /// budget at most, so that fetching titles never crowds out the scanner.
     pub async fn translation_pace(&self) -> Duration {

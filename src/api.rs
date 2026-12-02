@@ -17,6 +17,7 @@ use tokio::sync::Semaphore;
 use tower_http::compression::CompressionLayer;
 
 use crate::arb::{self, Book, Direction, Fee, Legs, Level, Top};
+use crate::depth::{self, Depths, Venue};
 use crate::model::{Depth, Group, MIN_COUNTED_PROFIT, Pair, PairState, Reward, RewardSpan, Solo};
 use crate::scanner::App;
 use crate::translate::{Translated, Translations};
@@ -61,7 +62,8 @@ const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; st
 #[derive(Clone)]
 struct Ctx {
     app: Arc<App>,
-    details: Cache<u64>,
+    /// Live books of one market, by its id and the size they were quoted for.
+    details: Cache<(u64, u32)>,
     series: Cache<(u64, &'static str)>,
     /// Bounds how many visitors can make us call the venues at once.
     upstream: Arc<Semaphore>,
@@ -318,6 +320,11 @@ async fn status(State(ctx): State<Ctx>) -> Json<Value> {
             let translations = app.translations();
             json!({ "markets": translations.len(), "waiting": translations.waiting_count() })
         }),
+        // Order books kept for quotes by size: how many are on hand, of how many wanted.
+        "depth": app.cfg.depth_interval.map(|round| {
+            let (books, wanted) = app.depths().progress();
+            json!({ "books": books, "wanted": wanted, "interval_secs": round.as_secs() })
+        }),
         "catalog_pages": health.catalog_pages,
         "prices": snapshot.as_ref().map(|s| json!({
             "at": s.at,
@@ -383,6 +390,9 @@ struct PairsQuery {
     rewarded: Option<String>,
     /// Least Predict Points per hour of the running reward period.
     min_reward: Option<String>,
+    /// Quote every market for this many shares at once, so that orders too
+    /// small to fill that do not set its prices.
+    min_shares: Option<String>,
     /// Also return one point per matching pair for the gap chart.
     points: Option<String>,
     /// `zh` when the reader wants Chinese titles: untranslated rows are then fetched first.
@@ -641,7 +651,10 @@ fn flag(raw: &Option<String>, default: bool) -> bool {
 /// The figures a pair is filtered and sorted by.
 struct Row<'a> {
     pair: &'a Pair,
+    /// Its prices as the row shows them: the scan's, or quotes for a size.
     state: &'a PairState,
+    /// The top of both books as the scan read them, dust included.
+    raw: &'a PairState,
     days: Option<f64>,
     gap: Option<f64>,
     /// The wider of the two venues' bid-ask spreads, when both are two-sided.
@@ -657,12 +670,13 @@ struct Row<'a> {
 }
 
 impl<'a> Row<'a> {
-    fn new(pair: &'a Pair, state: &'a PairState, now_secs: i64) -> Row<'a> {
+    fn new(pair: &'a Pair, state: &'a PairState, raw: &'a PairState, now_secs: i64) -> Row<'a> {
         let days = pair.days_left(now_secs);
         let roi = state.depth.and_then(|d| d.fill.roi());
         Row {
             pair,
             state,
+            raw,
             days,
             gap: state.gap(),
             width: spread(&state.predict)
@@ -714,10 +728,11 @@ impl<'a> Row<'a> {
             "by_index": !pair.aligned_by_name,
             "end": pair.end_ts,
             "days": round_opt(self.days, 2),
-            "predict": venue_json(&state.predict, &pair.predict_url, pair.predict_volume24h, pair.predict_liquidity),
-            "poly": venue_json(&state.poly, &pair.poly_url, pair.poly_volume24h, pair.poly_liquidity),
+            "predict": venue_json(&state.predict, &self.raw.predict, &pair.predict_url, pair.predict_volume24h, pair.predict_liquidity),
+            "poly": venue_json(&state.poly, &self.raw.poly, &pair.poly_url, pair.poly_volume24h, pair.poly_liquidity),
             "outcomes": { "predict": pair.predict_outcomes, "poly": pair.poly_outcomes },
-            "reward": reward_json(&pair.reward, self.reward, &state.predict),
+            // Whether rewards count is Predict's call on the book as it stands, dust and all.
+            "reward": reward_json(&pair.reward, self.reward, &self.raw.predict),
             "reward_next": self.reward_next.map(span_json),
             "gap": round_opt(self.gap, 5),
             "edge": state.edge.map(|e| json!({
@@ -768,17 +783,84 @@ fn spread(top: &Top) -> Option<f64> {
     Some(top.ask? - top.bid?)
 }
 
-fn venue_json(top: &Top, url: &str, volume24h: f64, liquidity: f64) -> Value {
+/// A venue's quote for a market. `raw` is the top of its book as read; where the
+/// quote is for a size and that moved a price off the top, `top` says what was
+/// passed over.
+fn venue_json(top: &Top, raw: &Top, url: &str, volume24h: f64, liquidity: f64) -> Value {
+    let passed_over = (top.bid != raw.bid || top.ask != raw.ask).then(|| {
+        json!({
+            "bid": raw.bid,
+            "bid_size": round_opt(raw.bid_size, 2),
+            "ask": raw.ask,
+            "ask_size": round_opt(raw.ask_size, 2),
+        })
+    });
     json!({
         "bid": top.bid,
         "bid_size": round_opt(top.bid_size, 2),
         "ask": top.ask,
         "ask_size": round_opt(top.ask_size, 2),
         "mid": round_opt(top.mid(), 5),
+        "top": passed_over,
         "url": url,
         "volume24h": round(volume24h, 0),
         "liquidity": round(liquidity, 0),
     })
+}
+
+/// Quotes for a number of shares at once, worked out from the books kept between
+/// scans. See [`Depths::quote`].
+struct Sizing<'a> {
+    shares: f64,
+    depths: std::sync::RwLockReadGuard<'a, Depths>,
+    now_ms: i64,
+    stale_after: Duration,
+}
+
+impl<'a> Sizing<'a> {
+    /// `None` unless a size was asked for and books are being kept.
+    fn of(app: &'a App, raw: &Option<String>) -> Option<Sizing<'a>> {
+        let shares = shares_asked(raw)?;
+        let round = app.cfg.depth_interval?;
+        Some(Sizing {
+            shares,
+            depths: app.depths(),
+            now_ms: now_ms(),
+            stale_after: depth::stale_after(round),
+        })
+    }
+
+    fn top(&self, venue: Venue, id: u64, fresh: &Top) -> Top {
+        self.depths
+            .quote(venue, id, fresh, self.shares, self.now_ms, self.stale_after)
+    }
+
+    /// A pair priced for the size on both venues.
+    fn pair(&self, pair: &Pair, scanned: &PairState) -> PairState {
+        let predict = self.top(Venue::Predict, pair.id, &scanned.predict);
+        let poly = self.top(Venue::Poly, pair.id, &scanned.poly);
+        sized_state(pair, predict, poly, scanned.depth, self.shares)
+    }
+}
+
+/// The size a request wants quotes for, when it wants any.
+fn shares_asked(raw: &Option<String>) -> Option<f64> {
+    number(raw).filter(|shares| *shares > 0.0)
+}
+
+/// A pair's state from quotes for `shares`. What its books lock in was walked in
+/// full and stands when it comes to at least that many shares; a smaller
+/// opportunity is one made of dust.
+fn sized_state(
+    pair: &Pair,
+    predict: Top,
+    poly: Top,
+    walked: Option<Depth>,
+    shares: f64,
+) -> PairState {
+    let mut state = PairState::from_tops(pair, predict, poly);
+    state.depth = walked.filter(|depth| depth.fill.shares + 1e-9 >= shares);
+    state
 }
 
 fn depth_json(depth: &Depth, days: Option<f64>) -> Value {
@@ -830,6 +912,17 @@ async fn pairs(State(ctx): State<Ctx>, Query(query): Query<PairsQuery>) -> Json<
         max.is_none_or(|max| value.is_some_and(|v| v <= max + 1e-9))
     };
 
+    // Asked to quote for a size, every pair is priced again from the kept books.
+    let sizing = Sizing::of(&ctx.app, &query.min_shares);
+    let sized: Option<Vec<PairState>> = sizing.as_ref().map(|sizing| {
+        let pairs = snapshot.catalog.pairs.iter().zip(&snapshot.states);
+        pairs
+            .map(|(pair, state)| sizing.pair(pair, state))
+            .collect()
+    });
+    let min_shares = sizing.map(|sizing| sizing.shares);
+    let states: &[PairState] = sized.as_deref().unwrap_or(&snapshot.states);
+
     let translations = ctx.app.translations();
     // Single fixtures that pass every other filter: what the fixture choice alone hides.
     let mut hidden_matches = 0;
@@ -840,20 +933,20 @@ async fn pairs(State(ctx): State<Ctx>, Query(query): Query<PairsQuery>) -> Json<
         .catalog
         .pairs
         .iter()
-        .zip(&snapshot.states)
+        .zip(states.iter().zip(&snapshot.states))
         .filter(|(pair, _)| {
             let hit = !searching || search.finds(&Subject::of_pair(pair, &translations));
             found += usize::from(hit);
             hit
         })
-        .filter(|(pair, state)| {
+        .filter(|(pair, (state, _))| {
             (show_resolving || !pair.resolving)
                 && (!two_sided || state.two_sided())
                 && groups.as_ref().is_none_or(|g| g.contains(&pair.group))
                 && min_volume.is_none_or(|min| pair.predict_volume24h >= min)
                 && min_liquidity.is_none_or(|min| pair.poly_liquidity >= min)
         })
-        .map(|(pair, state)| Row::new(pair, state, now_secs))
+        .map(|(pair, (state, raw))| Row::new(pair, state, raw, now_secs))
         .filter(|row| {
             (!crossed || row.net.is_some_and(|net| net > 0.0))
                 && at_least(row.net, min_net)
@@ -956,6 +1049,7 @@ async fn pairs(State(ctx): State<Ctx>, Query(query): Query<PairsQuery>) -> Json<
         "titles_pending": titles_pending,
         "found": searching.then_some(found),
         "elsewhere": elsewhere,
+        "min_shares": min_shares,
         "points": points,
         "summary": summary,
     }))
@@ -995,10 +1089,20 @@ struct SoloQuery {
     rewarded: Option<String>,
     /// Least Predict Points per hour of the running reward period.
     min_reward: Option<String>,
+    /// Quote every market for this many shares at once.
+    min_shares: Option<String>,
     lang: Option<String>,
 }
 
-fn solo_json(solo: &Solo, top: &Top, now_secs: i64, translated: Option<&Translated>) -> Value {
+/// A Predict-only market as a row. `top` is its quote as shown, `raw` the top of
+/// its book as the scan read it.
+fn solo_json(
+    solo: &Solo,
+    top: &Top,
+    raw: &Top,
+    now_secs: i64,
+    translated: Option<&Translated>,
+) -> Value {
     json!({
         "id": solo.id,
         "title": solo.question,
@@ -1009,11 +1113,22 @@ fn solo_json(solo: &Solo, top: &Top, now_secs: i64, translated: Option<&Translat
         "variant": solo.variant,
         "round": solo.round,
         "resolving": solo.resolving,
-        "predict": venue_json(top, &solo.url, solo.volume24h, solo.liquidity),
+        "predict": venue_json(top, raw, &solo.url, solo.volume24h, solo.liquidity),
         "width": round_opt(spread(top), 5),
-        "reward": reward_json(&solo.reward, solo.reward.active(now_secs), top),
+        "reward": reward_json(&solo.reward, solo.reward.active(now_secs), raw),
         "reward_next": solo.reward.upcoming(now_secs).map(span_json),
     })
+}
+
+/// A Predict-only market on its way to the list.
+struct SoloRow<'a> {
+    solo: &'a Solo,
+    /// Its quote as the row shows it: the scan's, or one for a size.
+    top: &'a Top,
+    /// The top of its book as the scan read it.
+    raw: &'a Top,
+    /// The reward period running now.
+    reward: Option<RewardSpan>,
 }
 
 /// Markets that only Predict lists, with their top of book.
@@ -1029,36 +1144,51 @@ async fn solos(State(ctx): State<Ctx>, Query(query): Query<SoloQuery>) -> Json<V
     let (rewarded, min_reward) = (flag(&query.rewarded, false), number(&query.min_reward));
     let now_secs = now_ms() / 1000;
 
+    // Asked to quote for a size, every market is priced again from the kept books.
+    let sizing = Sizing::of(&ctx.app, &query.min_shares);
+    let sized: Option<Vec<Top>> = sizing.as_ref().map(|sizing| {
+        let solos = snapshot.catalog.solos.iter().zip(&snapshot.solo_tops);
+        solos
+            .map(|(solo, top)| sizing.top(Venue::Predict, solo.id, top))
+            .collect()
+    });
+    let min_shares = sizing.map(|sizing| sizing.shares);
+    let tops: &[Top] = sized.as_deref().unwrap_or(&snapshot.solo_tops);
+
     let translations = ctx.app.translations();
     // Rounds of up/down series that pass every other filter: what leaving them out hides.
     let mut hidden_rounds = 0;
     // What the search finds before any other filter has its say.
     let (searching, mut found) = (search.is_active(), 0);
-    // Each market with its top of book and the reward period running now.
-    let mut rows: Vec<(&Solo, &Top, Option<RewardSpan>)> = snapshot
+    let mut rows: Vec<SoloRow> = snapshot
         .catalog
         .solos
         .iter()
-        .zip(&snapshot.solo_tops)
+        .zip(tops.iter().zip(&snapshot.solo_tops))
         .filter(|(solo, _)| {
             let hit = !searching || search.finds(&Subject::of_solo(solo, &translations));
             found += usize::from(hit);
             hit
         })
-        .filter(|(solo, top)| {
+        .filter(|(solo, (top, _))| {
             (show_resolving || !solo.resolving)
                 && (!two_sided || top.two_sided())
                 && groups.as_ref().is_none_or(|g| g.contains(&solo.group))
                 && min_volume.is_none_or(|min| solo.volume24h >= min)
                 && max_width.is_none_or(|max| spread(top).is_some_and(|width| width <= max + 1e-9))
         })
-        .map(|(solo, top)| (solo, top, solo.reward.active(now_secs)))
-        .filter(|(_, _, reward)| {
-            (!rewarded || reward.is_some())
-                && min_reward.is_none_or(|min| reward.is_some_and(|span| span.rate >= min))
+        .map(|(solo, (top, raw))| SoloRow {
+            solo,
+            top,
+            raw,
+            reward: solo.reward.active(now_secs),
         })
-        .filter(|(solo, _, _)| {
-            let kept = show_rounds || !solo.round;
+        .filter(|row| {
+            (!rewarded || row.reward.is_some())
+                && min_reward.is_none_or(|min| row.reward.is_some_and(|span| span.rate >= min))
+        })
+        .filter(|row| {
+            let kept = show_rounds || !row.solo.round;
             hidden_rounds += usize::from(!kept);
             kept
         })
@@ -1066,39 +1196,39 @@ async fn solos(State(ctx): State<Ctx>, Query(query): Query<SoloQuery>) -> Json<V
 
     let sort = query.sort.as_deref().unwrap_or("predict_volume");
     let descending = query.order.as_deref() != Some("asc");
-    let figure = |(solo, top, reward): &(&Solo, &Top, Option<RewardSpan>)| match sort {
-        "predict_liquidity" => Some(solo.liquidity),
-        "reward" => reward.map(|span| span.rate),
-        "width" => spread(top),
-        "mid" => top.mid(),
-        _ => Some(solo.volume24h),
+    let figure = |row: &SoloRow| match sort {
+        "predict_liquidity" => Some(row.solo.liquidity),
+        "reward" => row.reward.map(|span| span.rate),
+        "width" => spread(row.top),
+        "mid" => row.top.mid(),
+        _ => Some(row.solo.volume24h),
     };
     rows.sort_by(|a, b| {
         by_figure(figure(a), figure(b), descending)
-            .then_with(|| b.0.volume24h.total_cmp(&a.0.volume24h))
-            .then_with(|| a.0.id.cmp(&b.0.id))
+            .then_with(|| b.solo.volume24h.total_cmp(&a.solo.volume24h))
+            .then_with(|| a.solo.id.cmp(&b.solo.id))
     });
 
     let summary = json!({
         "matching": rows.len(),
-        "two_sided": rows.iter().filter(|(_, top, _)| top.two_sided()).count(),
-        "rewarded": rows.iter().filter(|(_, _, reward)| reward.is_some()).count(),
-        "reward_rate": round(rows.iter().filter_map(|(_, _, reward)| *reward).map(|span| span.rate).sum(), 0),
-        "volume24h": round(rows.iter().map(|(solo, _, _)| solo.volume24h).sum(), 0),
-        "liquidity": round(rows.iter().map(|(solo, _, _)| solo.liquidity).sum(), 0),
+        "two_sided": rows.iter().filter(|row| row.top.two_sided()).count(),
+        "rewarded": rows.iter().filter(|row| row.reward.is_some()).count(),
+        "reward_rate": round(rows.iter().filter_map(|row| row.reward).map(|span| span.rate).sum(), 0),
+        "volume24h": round(rows.iter().map(|row| row.solo.volume24h).sum(), 0),
+        "liquidity": round(rows.iter().map(|row| row.solo.liquidity).sum(), 0),
         "hidden_rounds": hidden_rounds,
     });
     let (offset, limit) = page_of(&query.offset, &query.limit);
     let shown = || rows.iter().skip(offset).take(limit);
     let page: Vec<Value> = shown()
-        .map(|(solo, top, _)| {
-            let translated = translations.get(solo.id).map(Arc::as_ref);
-            solo_json(solo, top, now_secs, translated)
+        .map(|row| {
+            let translated = translations.get(row.solo.id).map(Arc::as_ref);
+            solo_json(row.solo, row.top, row.raw, now_secs, translated)
         })
         .collect();
     let untranslated: Vec<&str> = shown()
-        .filter(|(solo, _, _)| translations.get(solo.id).is_none())
-        .map(|(solo, _, _)| solo.category_slug.as_str())
+        .filter(|row| translations.get(row.solo.id).is_none())
+        .map(|row| row.solo.category_slug.as_str())
         .collect();
     // What the same search finds among the pairs.
     let elsewhere = match searching {
@@ -1121,6 +1251,7 @@ async fn solos(State(ctx): State<Ctx>, Query(query): Query<SoloQuery>) -> Json<V
         "titles_pending": titles_pending,
         "found": searching.then_some(found),
         "elsewhere": elsewhere,
+        "min_shares": min_shares,
         "summary": summary,
     }))
 }
@@ -1153,7 +1284,11 @@ fn book_json(book: &Book) -> Value {
 }
 
 /// Live order books of one pair, with both directions priced against them.
-async fn pair_detail(State(ctx): State<Ctx>, Path(id): Path<u64>) -> Result<Response, ApiFailure> {
+async fn pair_detail(
+    State(ctx): State<Ctx>,
+    Path(id): Path<u64>,
+    Query(query): Query<DetailQuery>,
+) -> Result<Response, ApiFailure> {
     let catalog = ctx.app.catalog().ok_or_else(loading)?;
     let pair = catalog.pairs.iter().find(|p| p.id == id).ok_or_else(|| {
         ApiFailure(
@@ -1161,7 +1296,9 @@ async fn pair_detail(State(ctx): State<Ctx>, Path(id): Path<u64>) -> Result<Resp
             format!("no matched market with id {id}"),
         )
     })?;
-    if let Some(cached) = ctx.details.get(id, DETAIL_TTL) {
+    let shares = query.shares(&ctx.app);
+    let key = (id, shares.map_or(0, |shares| shares.round() as u32));
+    if let Some(cached) = ctx.details.get(key, DETAIL_TTL) {
         return Ok(json_body(cached));
     }
 
@@ -1175,8 +1312,14 @@ async fn pair_detail(State(ctx): State<Ctx>, Path(id): Path<u64>) -> Result<Resp
     let (predict, poly) = books.map_err(upstream_failed)?;
 
     let now = now_ms();
-    let state = PairState::from_books(pair, &predict, &poly);
-    let row = Row::new(pair, &state, now / 1000);
+    let raw = PairState::from_books(pair, &predict, &poly);
+    // Asked to quote for a size, the live books answer exactly.
+    let sized = shares.map(|shares| {
+        let (predict, poly) = (predict.top_at(shares), poly.top_at(shares));
+        sized_state(pair, predict, poly, raw.depth, shares)
+    });
+    let state = sized.as_ref().unwrap_or(&raw);
+    let row = Row::new(pair, state, &raw, now / 1000);
     let translated = ctx.translated(id, &pair.category_slug);
     let directions: Vec<Value> = [Direction::PredictYes, Direction::PolyYes]
         .into_iter()
@@ -1219,6 +1362,7 @@ async fn pair_detail(State(ctx): State<Ctx>, Path(id): Path<u64>) -> Result<Resp
 
     let detail = json!({
         "at": now,
+        "min_shares": shares,
         "pair": row.json(now / 1000, translated.as_deref()),
         "info": {
             "predict_outcomes": pair.predict_outcomes,
@@ -1240,7 +1384,22 @@ async fn pair_detail(State(ctx): State<Ctx>, Path(id): Path<u64>) -> Result<Resp
         "directions": directions,
         "history": history,
     });
-    Ok(json_body(ctx.details.put(id, DETAIL_TTL, &detail)))
+    Ok(json_body(ctx.details.put(key, DETAIL_TTL, &detail)))
+}
+
+/// Query parameters of the two detail endpoints.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct DetailQuery {
+    /// Quote the market for this many shares at once, as the list was asked to.
+    min_shares: Option<String>,
+}
+
+impl DetailQuery {
+    /// The size to quote for. As in the lists, none unless books are being kept.
+    fn shares(&self, app: &App) -> Option<f64> {
+        shares_asked(&self.min_shares).filter(|_| app.cfg.depth_interval.is_some())
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1356,10 +1515,16 @@ fn find_solo(catalog: &crate::model::Catalog, id: u64) -> Result<&Solo, ApiFailu
 }
 
 /// The live order book of one Predict-only market.
-async fn solo_detail(State(ctx): State<Ctx>, Path(id): Path<u64>) -> Result<Response, ApiFailure> {
+async fn solo_detail(
+    State(ctx): State<Ctx>,
+    Path(id): Path<u64>,
+    Query(query): Query<DetailQuery>,
+) -> Result<Response, ApiFailure> {
     let catalog = ctx.app.catalog().ok_or_else(loading)?;
     let solo = find_solo(&catalog, id)?;
-    if let Some(cached) = ctx.details.get(id, DETAIL_TTL) {
+    let shares = query.shares(&ctx.app);
+    let key = (id, shares.map_or(0, |shares| shares.round() as u32));
+    if let Some(cached) = ctx.details.get(key, DETAIL_TTL) {
         return Ok(json_body(cached));
     }
     let book = {
@@ -1368,14 +1533,16 @@ async fn solo_detail(State(ctx): State<Ctx>, Path(id): Path<u64>) -> Result<Resp
     }
     .map_err(upstream_failed)?;
     let translated = ctx.translated(id, &solo.category_slug);
-    let (now, top) = (now_ms(), book.top());
+    let (now, raw) = (now_ms(), book.top());
+    let top = shares.map_or(raw, |shares| book.top_at(shares));
     let detail = json!({
         "at": now,
-        "market": solo_json(solo, &top, now / 1000, translated.as_deref()),
+        "min_shares": shares,
+        "market": solo_json(solo, &top, &raw, now / 1000, translated.as_deref()),
         "info": { "fee_bps": solo.fee_bps, "precision": solo.precision },
         "book": book_json(&book),
     });
-    Ok(json_body(ctx.details.put(id, DETAIL_TTL, &detail)))
+    Ok(json_body(ctx.details.put(key, DETAIL_TTL, &detail)))
 }
 
 /// Predict's own price history of one Predict-only market.
