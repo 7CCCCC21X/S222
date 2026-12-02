@@ -1,0 +1,130 @@
+# 价差雷达 · Predict × Polymarket
+
+扫描 [Predict](https://predict.fun) 和 [Polymarket](https://polymarket.com) 上**同一个问题**的市场，找出两边的价差，
+并算出扣除手续费、按真实盘口深度能锁定多少利润。Rust 写的单个二进制，前端内嵌其中，一条 Dockerfile 即可部署到 Railway。
+
+![仪表盘截图](docs/screenshot.png)
+
+## 怎么找出有价差的市场
+
+**1. 精确配对，不靠标题猜。** Predict 的市场接口（`GET /v1/markets`）里每个市场都带一个
+`polymarketConditionIds` 字段，直接给出同一问题在 Polymarket 上的 condition id。拿它去 Polymarket 的
+Gamma 接口（`GET /markets?condition_ids=…`）就能取到对应市场、它两个结果的 token 和手续费参数。
+写这段时 Predict 约 1.6 万个开放市场里有 1.2 万个能这样配上。两边"第一个结果"是否对应，会再用结果名称核对一遍
+（`Over 2.5` 对 `Over`、`UTAH` 对 `Utah`）；万一顺序相反会自动取另一个 token，名称完全对不上的按顺序对齐并在界面上标注。
+
+**2. 每轮先取两边的买一卖一。** 默认每 15 秒一轮，全部走批量接口：Predict `GET /v1/markets/quotes`（一次 500 个市场），
+Polymarket `POST /prices`（一次 250 个 token）。1.2 万对市场一轮约 2–3 秒。
+
+**3. 看盘口有没有交叉。** 一份 Yes 加一份 No 到期必然兑付 $1，所以只要"这边买 Yes + 那边买 No"的总成本低于 $1 就是锁定利润。
+两边盘口都按 Yes 计价，买 No 的价格 = 1 − 对方的 Yes 买价。两个方向都算：
+
+| 方向 | Yes 腿 | No 腿 |
+| --- | --- | --- |
+| Predict 买 Yes + Polymarket 买 No | Predict 卖一 | 1 − Polymarket 买一 |
+| Polymarket 买 Yes + Predict 买 No | Polymarket 卖一 | 1 − Predict 买一 |
+
+`净价差 = 1 − Yes 腿含费成本 − No 腿含费成本`
+
+**4. 对净价差为正的市场再拉完整盘口。** 第一档有价差不代表能成交多少，所以沿两边盘口逐档往下吃，直到下一份不再赚钱为止，
+得到可成交份数、需要本金、可锁定利润、收益率，以及按到期日折算的年化（资金要锁到结算，年化比绝对利润更能说明值不值得做）。
+
+**5. 手续费按两边官方公式计入**（两边挂单方都不收费）：
+
+| 平台 | 吃单手续费 | 备注 |
+| --- | --- | --- |
+| Predict | `费率 × min(p, 1 − p) × 份数`，费率取市场的 `feeRateBps`（目前 2%） | 买入时从到手份数里扣，所以按"到手一份的真实成本"折算 |
+| Polymarket | `份数 × 费率 × p × (1 − p)`，费率取市场的 `feeSchedule.rate` | 因品类而异：0（地缘政治等）、0.01（经济、加密等）、0.05（体育、金融、选举等） |
+
+**6. 挂单对冲的保本价。** 在 Predict 挂单（免手续费）成交后去 Polymarket 吃单对冲：
+挂买不亏的最高价 = `1 − Polymarket 买 No 的含费成本`，挂卖不亏的最低价 = `Polymarket 买 Yes 的含费成本`。
+
+## 页面上有什么
+
+- **概览卡片**：当前可锁定的机会数、利润合计、需占用本金、最高年化、已配对市场数（附近 24 小时走势）。
+- **价差分布图**：每个点是一个市场，横轴 Polymarket 价格、纵轴 Predict 比它贵多少；扣费后仍可套利的点高亮，悬停看数值，点击看详情。
+- **三种视图的列表**：吃单套利（按可锁定利润 / 年化排序）、挂单对冲（保本价、挂单空间、Predict 积分奖励）、中间价差。支持搜索、分类、利润 / 年化 / 到期天数等筛选，筛选条件保存在网址里。
+- **市场详情**：两个方向的逐项拆解、逐档成交曲线（两条线之间的面积就是利润）、两边实时盘口、两边历史价格、这个机会持续了多久，以及直达两个平台的链接。
+
+## 部署到 Railway
+
+1. **准备 Predict API Key。** 主网每个请求都要带 Key：到 <https://developers.predict.fun> 新建应用并生成一个（免费）。Polymarket 的行情接口不需要 Key。
+2. **新建项目。** Railway 控制台 → New Project → Deploy from GitHub repo → 选择本仓库。仓库根目录有 `Dockerfile`，Railway 会自动用它构建（首次约 5 分钟）。
+3. **配置变量。** 服务的 Variables 页添加 `PREDICT_API_KEY`，值为第 1 步的 Key。保存后会自动重新部署。
+4. **开放访问。** 服务的 Settings → Networking → Generate Domain，得到一个 `*.up.railway.app` 网址。
+5. （可选）Settings → Deploy 里把 Healthcheck Path 设为 `/healthz`，之后每次发版都会等新版本就绪再切流量。
+
+没配 Key 时网站也能打开，页面会直接提示缺什么、怎么补。服务启动后约一分钟翻完全部市场目录，期间页面会边加载边显示。
+
+> 仓库里没有 `railway.toml`：Railway 已弃用这种"Config as Code"文件，新建的服务不再读取它。构建方式完全由 `Dockerfile` 决定，端口由 Railway 注入的 `PORT` 决定。
+
+### 环境变量
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `PREDICT_API_KEY` | 无（主网必填） | Predict API Key，作为 `x-api-key` 请求头发送 |
+| `PORT` | `8080` | 监听端口，Railway 会自动设置 |
+| `SCAN_INTERVAL_SECS` | `15` | 行情刷新间隔（5–3600 秒） |
+| `CATALOG_REFRESH_SECS` | `900` | 重建市场配对目录的间隔（60–86400 秒） |
+| `DEPTH_PAIRS_LIMIT` | `300` | 每轮最多为多少个有价差的市场拉完整盘口（10–500） |
+| `PREDICT_API_BASE` | `https://api.predict.fun` | 改成 `https://api-testnet.predict.fun` 可不带 Key 连测试网（价格不是真实市场，仅用于检查部署） |
+| `POLYMARKET_GAMMA_BASE` / `POLYMARKET_CLOB_BASE` | 官方地址 | 一般不用改 |
+| `RUST_LOG` | `info` | 日志级别，例如 `info,spread_radar=debug` |
+
+请求量：默认配置下每轮约 25 次 Predict 报价请求（交易类限额内，约 100 次/分钟）和 50 次 Polymarket 请求；
+目录每 15 分钟翻一遍约 160 页，并会按接口返回的 `RateLimit-*` 响应头自动放慢，新申请的 Key 的默认限额足够用。
+
+## 本地运行
+
+```bash
+export PREDICT_API_KEY=你的Key
+cargo run --release
+# 打开 http://localhost:8080
+```
+
+或者用容器：
+
+```bash
+docker build -t spread-radar .
+docker run --rm -p 8080:8080 -e PREDICT_API_KEY=你的Key spread-radar
+```
+
+## 接口
+
+页面用的 JSON 接口也可以直接调用：
+
+| 接口 | 说明 |
+| --- | --- |
+| `GET /api/status` | 扫描状态、目录规模、全局汇总 |
+| `GET /api/pairs` | 市场列表。参数：`sort`（`profit` `net` `roi` `apy` `cost` `gap` `maker` `days` `predict_volume` `poly_liquidity` `reward`）、`order`、`limit`、`offset`、`q`、`groups`、`min_profit`、`min_net`、`min_apy`、`min_maker`、`max_width`、`max_days`、`min_predict_volume`、`min_poly_liquidity`、`crossed`、`two_sided`、`resolving`、`in_play`、`points` |
+| `GET /api/pairs/{id}` | 单个市场：两边实时盘口、两个方向的逐档成交结果（`id` 为 Predict 市场 ID） |
+| `GET /api/pairs/{id}/series?range=1d\|1w\|1m` | 两边各自的历史价格 |
+| `GET /api/board` | 近 24 小时每分钟的全局汇总 |
+| `GET /healthz` | 存活检查 |
+
+价格都是 0–1 之间的小数（0.62 即 62¢），金额单位为美元。
+
+## 代码结构
+
+```
+src/arb.rs         纯计算：手续费、双向净价差、逐档吃单、保本价、结果对齐
+src/predict.rs     Predict REST 客户端（目录、报价、盘口、历史）
+src/polymarket.rs  Polymarket Gamma + CLOB 客户端
+src/http.rs        公用 HTTP：重试、限流门、容错解析
+src/model.rs       配对、快照、汇总
+src/scanner.rs     后台循环：建目录、扫行情、记历史
+src/api.rs         HTTP 接口与内嵌的前端文件
+src/tests.rs       端到端测试：本地模拟两个平台，把扫描器和接口完整跑一遍
+web/               仪表盘（原生 JS，无构建步骤，编译进二进制）
+```
+
+`cargo test` 不需要联网。
+
+## 用之前要知道的
+
+- **结算规则可能不完全一样。** 配对来自 Predict 自己的标注，问题文本基本逐字相同，但两边的结算来源、争议流程是各自独立的，下单前请自己对一遍规则。
+- **两条腿不能原子成交。** 先成交的一边在另一边补上之前是裸露的；价差小、盘口薄的时候尤其要注意。
+- **资金占用。** 本金分别锁在 BNB Chain（USDT）和 Polygon（USDC）上直到结算，很多机会绝对利润不小但年化很低，所以列表里同时给出了年化。
+- **没算进去的成本。** 最小下单量、gas、跨链与出入金、USDT/USDC 汇差都没有计入。
+- **到期日取自 Polymarket 标注**，实际结算可能更早或更晚，年化只是估算。
+- 历史记录只存在内存里，服务重启后从头累计。本项目只读取公开行情，不下单，不构成投资建议。

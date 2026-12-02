@@ -1,0 +1,6 @@
+# Everything the image build does not read.
+*
+!Cargo.toml
+!Cargo.lock
+!src/
+!web/

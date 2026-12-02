@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>价差雷达 · Predict × Polymarket</title>
+    <meta name="description" content="扫描 Predict 与 Polymarket 上同一问题的市场，找出扣除手续费后仍可锁定的价差。" />
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23191919'/%3E%3Cpath d='M6 21l6-7 5 4 9-10' fill='none' stroke='%23338ced' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpath d='M6 25l6-4 5 2 9-7' fill='none' stroke='%23e76624' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"
+    />
+    <link rel="stylesheet" href="/assets/app.css" />
+    <script src="/assets/theme.js"></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true">
+          <rect width="32" height="32" rx="8" fill="var(--ink)" />
+          <path d="M6 21l6-7 5 4 9-10" fill="none" stroke="var(--predict)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" />
+          <path d="M6 25l6-4 5 2 9-7" fill="none" stroke="var(--poly)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+        <div>
+          <h1>价差雷达</h1>
+          <p>Predict × Polymarket 同题市场价差扫描</p>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <div id="status" class="status" data-state="loading" role="status" aria-live="polite">
+          <span class="dot"></span><span id="status-text">连接中…</span>
+        </div>
+        <button id="theme-toggle" class="icon-btn" type="button" title="切换明暗主题" aria-label="切换明暗主题">
+          <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M8 1.5a6.5 6.5 0 1 0 0 13V1.5z" fill="currentColor" />
+            <circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.5" />
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <main>
+      <section id="notice" class="card notice" hidden></section>
+
+      <section id="kpis" class="kpis" aria-label="概览"></section>
+
+      <section class="filters" aria-label="筛选">
+        <div class="seg" role="group" aria-label="视图" id="modes">
+          <button type="button" data-mode="taker" aria-pressed="true" title="两边同时吃单，买入 Yes + No 锁定差价">吃单套利</button>
+          <button type="button" data-mode="maker" aria-pressed="false" title="在 Predict 挂单，成交后去 Polymarket 吃单对冲">挂单对冲</button>
+          <button type="button" data-mode="gap" aria-pressed="false" title="两边中间价的差距">中间价差</button>
+        </div>
+        <label class="field search">
+          <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+            <circle cx="7" cy="7" r="5" fill="none" stroke="currentColor" stroke-width="1.6" />
+            <path d="M11 11l3.5 3.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+          </svg>
+          <input id="f-q" type="search" placeholder="搜索市场（英文关键词）" autocomplete="off" aria-label="搜索市场" />
+        </label>
+        <div class="menu" id="groups-menu">
+          <button type="button" id="groups-btn" aria-haspopup="true" aria-expanded="false">分类：全部</button>
+          <div class="menu-pop" id="groups-pop" hidden></div>
+        </div>
+        <label class="field" data-modes="taker" title="按深度吃单后可锁定的利润下限">
+          利润 ≥ $<input id="f-min-profit" type="number" min="0" step="1" inputmode="decimal" placeholder="不限" />
+        </label>
+        <label class="field" data-modes="taker" title="按到期日折算的年化收益下限">
+          年化 ≥<input id="f-min-apy" type="number" min="0" step="1" inputmode="decimal" placeholder="不限" />%
+        </label>
+        <label class="field" data-modes="maker" title="按 Predict 现最优价挂单、成交后对冲，每份至少赚多少">
+          挂单空间 ≥<input id="f-min-maker" type="number" step="0.1" inputmode="decimal" placeholder="不限" />¢
+        </label>
+        <label class="field" data-modes="gap" title="两边各自的买卖价差上限；报价太宽的市场中间价没有意义">
+          买卖价差 ≤<input id="f-max-width" type="number" min="0" step="1" inputmode="decimal" placeholder="不限" />¢
+        </label>
+        <label class="field" data-modes="maker gap" title="Predict 近 24 小时成交额下限">
+          Predict 24h ≥ $<input id="f-min-volume" type="number" min="0" step="100" inputmode="decimal" placeholder="不限" />
+        </label>
+        <label class="field" data-modes="maker gap" title="Polymarket 流动性下限">
+          Polymarket 流动性 ≥ $<input id="f-min-liquidity" type="number" min="0" step="1000" inputmode="decimal" placeholder="不限" />
+        </label>
+        <label class="field" title="距 Polymarket 标注的到期日最多多少天">
+          到期 ≤<input id="f-max-days" type="number" min="0" step="1" inputmode="decimal" placeholder="不限" />天
+        </label>
+        <div class="toggles">
+          <label class="check" title="只保留盘口价扣费后仍有正价差的市场">
+            <input id="f-crossed" type="checkbox" />只看可套利
+          </label>
+          <label class="check" title="只保留两个平台都同时有买价和卖价的市场">
+            <input id="f-two-sided" type="checkbox" />两边都有买卖报价
+          </label>
+          <label class="check" title="结果已被提议、正在结算流程中的市场默认隐藏">
+            <input id="f-resolving" type="checkbox" />包含结算中的市场
+          </label>
+          <label class="check" title="比赛已开始的体育市场，价格跳动快，价差多为瞬时">
+            <input id="f-in-play" type="checkbox" checked />包含进行中的比赛
+          </label>
+          <button type="button" class="link-btn" id="f-reset">重置筛选</button>
+        </div>
+      </section>
+
+      <section class="card" aria-labelledby="gap-title">
+        <div class="card-head">
+          <h2 id="gap-title">价差分布</h2>
+          <p class="sub" id="gap-sub">每个点是一个两边买卖报价都够紧（价差 ≤ 10¢）的市场：横轴是 Polymarket 中间价，纵轴是 Predict 中间价比它高多少。两条轴都做了非线性展开，把接近 0 / 100¢ 的价格和 1¢ 以内的小价差拉开来看。</p>
+          <div class="legend" id="gap-legend"></div>
+        </div>
+        <div class="card-body">
+          <div class="chart" id="gap-chart">
+            <canvas height="340" aria-label="价差分布散点图，数据见下方列表"></canvas>
+            <div class="tooltip" hidden></div>
+            <div class="empty" hidden></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="card" aria-labelledby="table-title">
+        <div class="card-head">
+          <h2 id="table-title">市场列表</h2>
+          <p class="sub" id="table-sub"></p>
+        </div>
+        <div class="table-scroll" style="margin-top: 8px">
+          <table class="pairs" id="pairs">
+            <thead></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <div class="table-foot">
+          <span id="table-count"></span>
+          <button type="button" class="btn" id="more" hidden>显示更多</button>
+        </div>
+      </section>
+
+      <details class="card howto">
+        <summary>这些数字是怎么算出来的</summary>
+        <div class="card-body">
+          <p>
+            <b>怎么配对：</b>Predict 的市场接口自带 <code>polymarketConditionIds</code> 字段，直接给出同一问题在 Polymarket 上的
+            condition id，因此配对是精确的，不靠标题模糊匹配。两边第一个结果（通常是 Yes）是否对应，会再用结果名称核对一遍；名称差异太大、只能按顺序对应的市场会标注「按顺序对齐」。
+          </p>
+          <p>
+            <b>吃单套利：</b>一份 Yes 加一份 No 到期必然兑付 $1。在便宜的一边买 Yes、另一边买 No，两条腿含手续费的成本合计低于 $1 的部分就是锁定利润。两边盘口都按 Yes 计价，买 No 的价格 = 1 − 对方的 Yes 买价。
+          </p>
+          <ul>
+            <li>净价差 = 1 − Yes 腿成本 − No 腿成本（均为盘口第一档、含吃单手续费）。</li>
+            <li>可锁定利润：沿两边盘口逐档往下吃，直到下一份不再赚钱为止，累计得到份数、本金和利润。只对第一档净价差为正的市场拉取完整盘口。</li>
+            <li>年化 = 收益率 × 365 ÷ 距到期天数（不足 1 天按 1 天算）。到期日取自 Polymarket，实际结算可能更早或更晚。</li>
+          </ul>
+          <p>
+            <b>手续费：</b>Predict 吃单费 = 费率 × min(p, 1 − p) × 份数，买入时从到手份数里扣；Polymarket 吃单费 = 份数 × 费率 × p × (1 − p)，费率因品类而异（0 ~ 0.05）。两边挂单（maker）都不收费。
+          </p>
+          <p>
+            <b>挂单对冲：</b>在 Predict 挂买单成交后，立刻去 Polymarket 买 No 对冲，不亏的最高挂买价 = 1 − Polymarket 买 No 的含费成本；挂卖同理。「挂单价差」是按 Predict 当前最优价挂单时每份能赚多少，前提是真的能成交。
+          </p>
+          <p>
+            <b>务必自己核对：</b>两边的结算规则和数据源可能不完全一致；两条腿无法原子成交，先成交的一边有敞口；资金分别锁在 BNB Chain（USDT）和 Polygon（USDC）直到结算；最小下单量、滑点、提款与跨链成本都未计入。本页只读取公开行情，不构成投资建议。
+          </p>
+        </div>
+      </details>
+    </main>
+
+    <div id="scrim" class="scrim" hidden></div>
+    <aside id="drawer" class="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title" hidden>
+      <div class="drawer-head">
+        <div style="min-width: 0">
+          <h2 id="drawer-title"></h2>
+          <div class="tags" id="drawer-tags"></div>
+          <div class="drawer-links" id="drawer-links"></div>
+        </div>
+        <button id="drawer-close" class="icon-btn" type="button" aria-label="关闭详情">
+          <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true">
+            <path d="M2 2l10 10M12 2L2 12" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+          </svg>
+        </button>
+      </div>
+      <div class="drawer-body" id="drawer-body"></div>
+    </aside>
+
+    <script type="module" src="/assets/app.js"></script>
+  </body>
+</html>

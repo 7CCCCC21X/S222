@@ -1,0 +1,464 @@
+//! Background work: keeps the catalog of matched markets and their prices current.
+//!
+//! Two loops run side by side. The catalog loop pages through Predict's open
+//! markets and looks each linked one up on Polymarket. The price loop reads the
+//! top of both books for every pair, then the full books of the pairs that cross.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use tokio::task::JoinHandle;
+
+use crate::config::Config;
+use crate::http::ApiError;
+use crate::model::{Catalog, Pair, PairState, Snapshot, Totals};
+use crate::polymarket::PolyClient;
+use crate::predict::{self, Market, PredictClient};
+
+/// History is kept at most this long, at one point per minute.
+const HISTORY_SPAN_SECS: i64 = 24 * 3600;
+const HISTORY_STEP_SECS: i64 = 60;
+/// Most pairs whose history is kept; the ones updated longest ago are dropped first.
+const HISTORY_MAX_PAIRS: usize = 3000;
+/// While the first catalog loads, what has been matched so far is published this often.
+const PARTIAL_PUBLISH_PAGES: usize = 8;
+
+/// Everything the HTTP handlers and the background loops share.
+pub struct App {
+    pub cfg: Config,
+    pub predict: PredictClient,
+    pub poly: PolyClient,
+    catalog: RwLock<Option<Arc<Catalog>>>,
+    snapshot: RwLock<Option<Arc<Snapshot>>>,
+    health: Mutex<Health>,
+    history: Mutex<History>,
+}
+
+/// Progress and failures of the background loops, for the status endpoint.
+#[derive(Debug, Clone, Default)]
+pub struct Health {
+    /// Predict refused our API key (or the lack of one).
+    pub unauthorized: bool,
+    pub catalog_error: Option<String>,
+    pub price_error: Option<String>,
+    /// Pages of Predict's listing read by the refresh that is running, if one is.
+    pub catalog_pages: Option<usize>,
+}
+
+/// One minute of a pair's locked-in opportunity.
+#[derive(Debug, Clone, Copy)]
+pub struct EdgePoint {
+    pub at: i64,
+    /// Net edge per share at the top of both books.
+    pub net: f32,
+    /// USD a taker could lock in.
+    pub profit: f32,
+    /// USD needed to do so.
+    pub cost: f32,
+}
+
+/// One minute of the whole board.
+#[derive(Debug, Clone, Copy)]
+pub struct BoardPoint {
+    pub at: i64,
+    pub totals: Totals,
+}
+
+#[derive(Debug, Default)]
+struct History {
+    board: VecDeque<BoardPoint>,
+    pairs: HashMap<u64, VecDeque<EdgePoint>>,
+    last_recorded: i64,
+}
+
+impl App {
+    pub fn new(cfg: Config) -> Arc<App> {
+        Arc::new(App {
+            predict: PredictClient::new(&cfg),
+            poly: PolyClient::new(&cfg),
+            cfg,
+            catalog: RwLock::default(),
+            snapshot: RwLock::default(),
+            health: Mutex::default(),
+            history: Mutex::default(),
+        })
+    }
+
+    pub fn catalog(&self) -> Option<Arc<Catalog>> {
+        self.catalog.read().expect("catalog lock").clone()
+    }
+
+    pub fn snapshot(&self) -> Option<Arc<Snapshot>> {
+        self.snapshot.read().expect("snapshot lock").clone()
+    }
+
+    pub fn health(&self) -> Health {
+        self.health.lock().expect("health lock").clone()
+    }
+
+    fn set_health(&self, update: impl FnOnce(&mut Health)) {
+        update(&mut self.health.lock().expect("health lock"));
+    }
+
+    fn publish_catalog(&self, catalog: Catalog) {
+        *self.catalog.write().expect("catalog lock") = Some(Arc::new(catalog));
+    }
+
+    pub fn board_history(&self) -> Vec<BoardPoint> {
+        self.history
+            .lock()
+            .expect("history lock")
+            .board
+            .iter()
+            .copied()
+            .collect()
+    }
+
+    pub fn pair_history(&self, id: u64) -> Vec<EdgePoint> {
+        let history = self.history.lock().expect("history lock");
+        history
+            .pairs
+            .get(&id)
+            .map(|points| points.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// Starts the background loops. They run until the process exits.
+    pub fn spawn(self: &Arc<App>) {
+        if self.cfg.missing_key() {
+            tracing::warn!(
+                "PREDICT_API_KEY is not set: Predict mainnet refuses requests without one, nothing will be scanned"
+            );
+            self.set_health(|h| h.unauthorized = true);
+            return;
+        }
+        tokio::spawn(catalog_loop(self.clone()));
+        tokio::spawn(price_loop(self.clone()));
+    }
+}
+
+#[cfg(test)]
+impl App {
+    /// Runs one catalog refresh and one price scan, as the background loops would.
+    pub async fn run_once(self: &Arc<App>) -> Result<(), ApiError> {
+        let catalog = refresh_catalog(self).await?;
+        self.publish_catalog(catalog);
+        let snapshot = scan(self, self.catalog().expect("just published")).await?;
+        record_history(self, &snapshot);
+        *self.snapshot.write().expect("snapshot lock") = Some(Arc::new(snapshot));
+        Ok(())
+    }
+}
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+async fn catalog_loop(app: Arc<App>) {
+    loop {
+        let started = Instant::now();
+        let wait = match refresh_catalog(&app).await {
+            Ok(catalog) => {
+                tracing::info!(
+                    pairs = catalog.pairs.len(),
+                    predict_open = catalog.predict_open,
+                    linked = catalog.linked,
+                    secs = started.elapsed().as_secs(),
+                    "catalog refreshed"
+                );
+                app.publish_catalog(catalog);
+                app.set_health(|h| {
+                    h.catalog_error = None;
+                    h.unauthorized = false;
+                });
+                app.cfg.catalog_interval
+            }
+            Err(error) => {
+                tracing::warn!("catalog refresh failed: {error}");
+                app.set_health(|h| {
+                    h.unauthorized = error.is_refusal_by(predict::VENUE);
+                    h.catalog_error = Some(error.to_string());
+                });
+                // Without any catalog nothing works, so try again soon.
+                if app.catalog().is_some_and(|c| c.complete) {
+                    app.cfg.catalog_interval
+                } else {
+                    Duration::from_secs(30)
+                }
+            }
+        };
+        app.set_health(|h| h.catalog_pages = None);
+        tokio::time::sleep(wait).await;
+    }
+}
+
+/// Whether a Predict market can be one side of a pair: linked to Polymarket, and
+/// open for taking as well as making.
+fn pairable(market: &Market) -> bool {
+    !market.polymarket_condition_ids.is_empty() && market.trading_status == "OPEN"
+}
+
+/// Looks up the Polymarket twins of one page of Predict markets and joins them.
+async fn match_page(app: Arc<App>, markets: Vec<Market>) -> Result<Vec<Pair>, ApiError> {
+    let ids: Vec<String> = markets
+        .iter()
+        .flat_map(|m| m.polymarket_condition_ids.iter().cloned())
+        .collect();
+    let twins = app.poly.markets(&ids).await?;
+    // Closed markets are absent from the lookup; ones that stopped taking orders are dropped here.
+    let by_condition: HashMap<String, _> = twins
+        .iter()
+        .filter(|t| t.accepting_orders != Some(false))
+        .map(|t| (t.condition_id.to_lowercase(), t))
+        .collect();
+    Ok(markets
+        .iter()
+        .filter_map(|market| {
+            let twin = market
+                .polymarket_condition_ids
+                .iter()
+                .find_map(|id| by_condition.get(&id.to_lowercase()))?;
+            Pair::build(market, twin)
+        })
+        .collect())
+}
+
+/// Pages through every open Predict market and pairs the linked ones. While no
+/// complete catalog exists yet, publishes what it has every few pages so the
+/// board fills in as the first load progresses.
+async fn refresh_catalog(app: &Arc<App>) -> Result<Catalog, ApiError> {
+    let first_load = !app.catalog().is_some_and(|c| c.complete);
+    let mut catalog = Catalog::default();
+    let mut seen: HashSet<u64> = HashSet::new();
+    let mut matching: VecDeque<JoinHandle<Result<Vec<Pair>, ApiError>>> = VecDeque::new();
+    let mut cursor: Option<String> = None;
+    let mut pages = 0;
+
+    loop {
+        let started = Instant::now();
+        let page = app.predict.markets_page(cursor.as_deref()).await?;
+        pages += 1;
+        app.set_health(|h| h.catalog_pages = Some(pages));
+
+        // Listings shift while they are paged, so a market can show up twice.
+        let fresh: Vec<Market> = page
+            .markets
+            .into_iter()
+            .filter(|m| seen.insert(m.id))
+            .collect();
+        catalog.predict_open += fresh.len();
+        let linked: Vec<Market> = fresh.into_iter().filter(pairable).collect();
+        catalog.linked += linked.len();
+        if !linked.is_empty() {
+            matching.push_back(tokio::spawn(match_page(app.clone(), linked)));
+        }
+
+        cursor = page.cursor;
+        let last = cursor.is_none();
+        let publish = first_load && pages % PARTIAL_PUBLISH_PAGES == 0;
+        if last || publish {
+            for task in matching.drain(..) {
+                let pairs = task.await.expect("matching task panicked")?;
+                catalog.pairs.extend(pairs);
+            }
+        }
+        if last {
+            break;
+        }
+        if publish {
+            app.publish_catalog(Catalog {
+                pairs: catalog.pairs.clone(),
+                built_at: now_ms(),
+                complete: false,
+                predict_open: catalog.predict_open,
+                linked: catalog.linked,
+            });
+        }
+        if let Some(rest) = app
+            .predict
+            .catalog_pace()
+            .await
+            .checked_sub(started.elapsed())
+        {
+            tokio::time::sleep(rest).await;
+        }
+    }
+
+    catalog.built_at = now_ms();
+    catalog.complete = true;
+    Ok(catalog)
+}
+
+async fn price_loop(app: Arc<App>) {
+    let mut ticker = tokio::time::interval(app.cfg.scan_interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticker.tick().await;
+        let Some(catalog) = app.catalog() else {
+            // Poll quickly until the first pairs arrive.
+            ticker.reset_after(Duration::from_secs(1));
+            continue;
+        };
+        if catalog.pairs.is_empty() {
+            continue;
+        }
+        match scan(&app, catalog).await {
+            Ok(snapshot) => {
+                tracing::debug!(
+                    pairs = snapshot.totals.pairs,
+                    arbs = snapshot.totals.arbs,
+                    took_ms = snapshot.took_ms,
+                    "prices refreshed"
+                );
+                record_history(&app, &snapshot);
+                *app.snapshot.write().expect("snapshot lock") = Some(Arc::new(snapshot));
+                app.set_health(|h| h.price_error = None);
+            }
+            Err(error) => {
+                tracing::warn!("price scan failed: {error}");
+                app.set_health(|h| {
+                    h.unauthorized |= error.is_refusal_by(predict::VENUE);
+                    h.price_error = Some(error.to_string());
+                });
+            }
+        }
+    }
+}
+
+/// Reads prices for every pair of the catalog and works out what they are worth.
+async fn scan(app: &App, catalog: Arc<Catalog>) -> Result<Snapshot, ApiError> {
+    let started = Instant::now();
+    let pairs = &catalog.pairs;
+    let ids: Vec<u64> = pairs.iter().map(|p| p.id).collect();
+    let tokens: Vec<String> = pairs.iter().map(|p| p.poly_token.clone()).collect();
+
+    // Top of book for everything: cheap, and enough to tell which pairs cross.
+    let (quotes, prices) = tokio::try_join!(app.predict.quotes(&ids), app.poly.prices(&tokens))?;
+    let at = now_ms();
+    let mut states: Vec<PairState> = pairs
+        .iter()
+        .map(|pair| {
+            let predict = quotes.get(&pair.id).copied().unwrap_or_default();
+            let poly = prices.get(&pair.poly_token).copied().unwrap_or_default();
+            PairState::from_tops(pair, predict, poly)
+        })
+        .collect();
+
+    // Full books for the pairs that cross: the top level alone says nothing about
+    // how much can actually be taken.
+    let (crossing, depth_skipped) = crossing_pairs(&states, app.cfg.depth_limit);
+    if !crossing.is_empty() {
+        let focus_ids: Vec<u64> = crossing.iter().map(|&i| pairs[i].id).collect();
+        let focus_tokens: Vec<String> = crossing
+            .iter()
+            .map(|&i| pairs[i].poly_token.clone())
+            .collect();
+        match tokio::try_join!(
+            app.predict.orderbooks(&focus_ids),
+            app.poly.books(&focus_tokens)
+        ) {
+            Ok((predict_books, poly_books)) => {
+                for &i in &crossing {
+                    let pair = &pairs[i];
+                    // A pair whose book is missing on either side keeps its top-of-book state.
+                    if let (Some(predict), Some(poly)) = (
+                        predict_books.get(&pair.id),
+                        poly_books.get(&pair.poly_token),
+                    ) {
+                        states[i] = PairState::from_books(pair, predict, poly);
+                    }
+                }
+            }
+            // Top-of-book figures are still right; only the sizes are missing this round.
+            Err(error) => tracing::warn!("order books unavailable this scan: {error}"),
+        }
+    }
+
+    Ok(Snapshot {
+        at,
+        totals: Snapshot::totals_of(pairs, &states, at / 1000),
+        states,
+        catalog,
+        took_ms: started.elapsed().as_millis() as u64,
+        depth_skipped,
+    })
+}
+
+/// Indices of the pairs with a positive net edge at the top of book, best first and
+/// at most `limit` of them, with how many were left out.
+fn crossing_pairs(states: &[PairState], limit: usize) -> (Vec<usize>, usize) {
+    let mut crossing: Vec<(usize, f64)> = states
+        .iter()
+        .enumerate()
+        .filter_map(|(i, state)| Some((i, state.edge?.net)))
+        .filter(|(_, net)| *net > 0.0)
+        .collect();
+    crossing.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let skipped = crossing.len().saturating_sub(limit);
+    (
+        crossing.into_iter().take(limit).map(|(i, _)| i).collect(),
+        skipped,
+    )
+}
+
+/// Appends this scan to the in-memory history, at most once a minute.
+fn record_history(app: &App, snapshot: &Snapshot) {
+    let at = snapshot.at / 1000;
+    let mut history = app.history.lock().expect("history lock");
+    if at - history.last_recorded < HISTORY_STEP_SECS {
+        return;
+    }
+    history.last_recorded = at;
+    let horizon = at - HISTORY_SPAN_SECS;
+
+    history.board.push_back(BoardPoint {
+        at,
+        totals: snapshot.totals,
+    });
+    while history.board.front().is_some_and(|p| p.at < horizon) {
+        history.board.pop_front();
+    }
+
+    let mut live: HashSet<u64> = HashSet::new();
+    for (pair, state) in snapshot.catalog.pairs.iter().zip(&snapshot.states) {
+        let Some(depth) = state.depth else { continue };
+        live.insert(pair.id);
+        history
+            .pairs
+            .entry(pair.id)
+            .or_default()
+            .push_back(EdgePoint {
+                at,
+                net: state.edge.map_or(0.0, |e| e.net) as f32,
+                profit: depth.fill.profit as f32,
+                cost: depth.fill.cost as f32,
+            });
+    }
+    history.pairs.retain(|id, points| {
+        // Mark the minute an opportunity closed, so its chart drops to zero there.
+        if !live.contains(id) && points.back().is_some_and(|p| p.profit > 0.0) {
+            points.push_back(EdgePoint {
+                at,
+                net: 0.0,
+                profit: 0.0,
+                cost: 0.0,
+            });
+        }
+        while points.front().is_some_and(|p| p.at < horizon) {
+            points.pop_front();
+        }
+        !points.is_empty()
+    });
+    if history.pairs.len() > HISTORY_MAX_PAIRS {
+        let mut by_age: Vec<(i64, u64)> = history
+            .pairs
+            .iter()
+            .map(|(id, points)| (points.back().map_or(0, |p| p.at), *id))
+            .collect();
+        by_age.sort_unstable();
+        for (_, id) in by_age.iter().take(history.pairs.len() - HISTORY_MAX_PAIRS) {
+            history.pairs.remove(id);
+        }
+    }
+}

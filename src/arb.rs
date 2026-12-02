@@ -1,0 +1,661 @@
+//! Pure pricing math: taker fees, cross-venue edges and depth walks. No I/O.
+//!
+//! Everything is expressed on the YES axis of a binary market: a price is the
+//! USD cost of one YES share, in (0, 1). The NO side of a book is the YES side
+//! mirrored: a YES bid at `p` is a NO ask at `1 - p`, at the same size. Both
+//! venues document their books this way.
+//!
+//! A locked ("arbitrage") position buys YES on one venue and NO on the other.
+//! One YES plus one NO pays exactly 1 USD however the market resolves, so the
+//! position is profitable when the two legs cost less than 1 USD after fees.
+
+use serde::Serialize;
+
+/// Sizes and edges below this are treated as zero.
+const EPS: f64 = 1e-9;
+
+/// One price level of a YES book.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Level {
+    pub price: f64,
+    /// Shares resting at this price.
+    pub size: f64,
+}
+
+/// A YES-denominated order book with the best level of each side first.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Book {
+    /// Highest price first.
+    pub bids: Vec<Level>,
+    /// Lowest price first.
+    pub asks: Vec<Level>,
+}
+
+impl Book {
+    /// Builds a book from levels in any order, dropping levels that cannot trade
+    /// (price outside (0, 1), or no size).
+    pub fn new(bids: Vec<Level>, asks: Vec<Level>) -> Self {
+        let keep = |l: &Level| {
+            l.price.is_finite()
+                && l.size.is_finite()
+                && l.price > 0.0
+                && l.price < 1.0
+                && l.size > EPS
+        };
+        let mut bids: Vec<Level> = bids.into_iter().filter(keep).collect();
+        let mut asks: Vec<Level> = asks.into_iter().filter(keep).collect();
+        bids.sort_by(|a, b| b.price.total_cmp(&a.price));
+        asks.sort_by(|a, b| a.price.total_cmp(&b.price));
+        Book { bids, asks }
+    }
+
+    /// The asks of the NO side, best first: each YES bid seen from the other outcome.
+    pub fn no_asks(&self) -> Vec<Level> {
+        self.bids
+            .iter()
+            .map(|l| Level {
+                price: complement(l.price),
+                size: l.size,
+            })
+            .collect()
+    }
+
+    pub fn top(&self) -> Top {
+        Top {
+            bid: self.bids.first().map(|l| l.price),
+            bid_size: self.bids.first().map(|l| l.size),
+            ask: self.asks.first().map(|l| l.price),
+            ask_size: self.asks.first().map(|l| l.size),
+        }
+    }
+}
+
+/// `1 - price`, rounded so that binary floating point does not leak into prices
+/// (`1 - 0.62` is `0.38`, not `0.37999999999999995`).
+pub fn complement(price: f64) -> f64 {
+    ((1.0 - price) * 1e6).round() / 1e6
+}
+
+/// Best bid and ask of a YES book. Sizes are absent when only prices are known.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Top {
+    pub bid: Option<f64>,
+    pub bid_size: Option<f64>,
+    pub ask: Option<f64>,
+    pub ask_size: Option<f64>,
+}
+
+impl Top {
+    /// Midpoint of the book, when both sides are quoted.
+    pub fn mid(&self) -> Option<f64> {
+        match (self.bid, self.ask) {
+            (Some(b), Some(a)) => Some((a + b) / 2.0),
+            _ => None,
+        }
+    }
+
+    pub fn two_sided(&self) -> bool {
+        self.bid.is_some() && self.ask.is_some()
+    }
+}
+
+/// A venue's taker fee schedule.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Fee {
+    /// Predict: `bps / 10000 * min(p, 1 - p)` USD per share. On a buy it is taken
+    /// out of the shares received, so buying one share nets slightly less than one.
+    Predict { bps: f64 },
+    /// Polymarket: `rate * (p * (1 - p)) ^ exponent` USDC per share.
+    Polymarket { rate: f64, exponent: f64 },
+}
+
+impl Fee {
+    /// Shares kept from each share bought at `price`.
+    pub fn net_per_gross(&self, price: f64) -> f64 {
+        match *self {
+            Fee::Predict { bps } => 1.0 - bps / 10_000.0 * price.min(1.0 - price) / price,
+            Fee::Polymarket { .. } => 1.0,
+        }
+    }
+
+    /// All-in USD cost of ending up with exactly one share bought at `price` as a taker.
+    pub fn unit_cost(&self, price: f64) -> f64 {
+        match *self {
+            Fee::Predict { .. } => price / self.net_per_gross(price),
+            Fee::Polymarket { rate, exponent } => {
+                price + rate * (price * (1.0 - price)).powf(exponent)
+            }
+        }
+    }
+
+    /// The fee part of [`Fee::unit_cost`].
+    pub fn per_share(&self, price: f64) -> f64 {
+        self.unit_cost(price) - price
+    }
+}
+
+/// Which venue each leg of a locked position is bought on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum Direction {
+    /// Buy YES on Predict and NO on Polymarket.
+    #[serde(rename = "predict_yes")]
+    PredictYes,
+    /// Buy YES on Polymarket and NO on Predict.
+    #[serde(rename = "poly_yes")]
+    PolyYes,
+}
+
+/// The edge of a locked position priced at the best level of both books.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct TopEdge {
+    pub dir: Direction,
+    /// Price paid for the YES leg.
+    pub yes_price: f64,
+    /// Price paid for the NO leg.
+    pub no_price: f64,
+    /// `1 - yes_price - no_price`: profit per share before fees.
+    pub gross: f64,
+    /// Profit per share after both taker fees.
+    pub net: f64,
+}
+
+/// Edge of one direction at the top of both books, if both legs are quoted.
+pub fn top_edge(
+    dir: Direction,
+    predict: &Top,
+    poly: &Top,
+    predict_fee: Fee,
+    poly_fee: Fee,
+) -> Option<TopEdge> {
+    let (yes_price, no_price, yes_fee, no_fee) = match dir {
+        Direction::PredictYes => (predict.ask?, complement(poly.bid?), predict_fee, poly_fee),
+        Direction::PolyYes => (poly.ask?, complement(predict.bid?), poly_fee, predict_fee),
+    };
+    if !(yes_price > 0.0 && yes_price < 1.0 && no_price > 0.0 && no_price < 1.0) {
+        return None;
+    }
+    Some(TopEdge {
+        dir,
+        yes_price,
+        no_price,
+        gross: 1.0 - yes_price - no_price,
+        net: 1.0 - yes_fee.unit_cost(yes_price) - no_fee.unit_cost(no_price),
+    })
+}
+
+/// The better of the two directions by net edge.
+pub fn best_top_edge(
+    predict: &Top,
+    poly: &Top,
+    predict_fee: Fee,
+    poly_fee: Fee,
+) -> Option<TopEdge> {
+    let a = top_edge(Direction::PredictYes, predict, poly, predict_fee, poly_fee);
+    let b = top_edge(Direction::PolyYes, predict, poly, predict_fee, poly_fee);
+    match (a, b) {
+        (Some(a), Some(b)) => Some(if b.net > a.net { b } else { a }),
+        (a, b) => a.or(b),
+    }
+}
+
+/// What a taker can lock in by walking both books while each extra share still pays.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+pub struct Fill {
+    /// Locked YES+NO pairs (net of fees taken in shares).
+    pub shares: f64,
+    /// USD spent on both legs, fees included.
+    pub cost: f64,
+    /// USD locked in: `shares - cost`.
+    pub profit: f64,
+    /// Volume-weighted price paid for the YES leg, before fees.
+    pub avg_yes: f64,
+    /// Volume-weighted price paid for the NO leg, before fees.
+    pub avg_no: f64,
+}
+
+impl Fill {
+    /// Return on the capital tied up until resolution.
+    pub fn roi(&self) -> Option<f64> {
+        (self.cost > EPS).then(|| self.profit / self.cost)
+    }
+}
+
+/// Walks the asks of the YES leg and of the NO leg together, taking size while the
+/// next pair of shares still nets more than `min_edge` USD after fees.
+pub fn walk(
+    yes_asks: &[Level],
+    yes_fee: Fee,
+    no_asks: &[Level],
+    no_fee: Fee,
+    min_edge: f64,
+) -> Fill {
+    let (mut i, mut j) = (0, 0);
+    let mut yes_left = yes_asks.first().map_or(0.0, |l| l.size);
+    let mut no_left = no_asks.first().map_or(0.0, |l| l.size);
+    let mut fill = Fill::default();
+    let (mut yes_notional, mut no_notional) = (0.0, 0.0);
+
+    while i < yes_asks.len() && j < no_asks.len() {
+        let (py, pn) = (yes_asks[i].price, no_asks[j].price);
+        let unit = yes_fee.unit_cost(py) + no_fee.unit_cost(pn);
+        let edge = 1.0 - unit;
+        if edge <= min_edge + EPS {
+            break;
+        }
+        // Size is quoted in shares bought; a fee taken in shares shrinks what is kept.
+        let (yes_keep, no_keep) = (yes_fee.net_per_gross(py), no_fee.net_per_gross(pn));
+        let pairs = (yes_left * yes_keep).min(no_left * no_keep);
+        if pairs > EPS {
+            fill.shares += pairs;
+            fill.cost += pairs * unit;
+            fill.profit += pairs * edge;
+            yes_notional += pairs * py;
+            no_notional += pairs * pn;
+            yes_left -= pairs / yes_keep;
+            no_left -= pairs / no_keep;
+        }
+        if yes_left <= EPS {
+            i += 1;
+            yes_left = yes_asks.get(i).map_or(0.0, |l| l.size);
+        }
+        if no_left <= EPS {
+            j += 1;
+            no_left = no_asks.get(j).map_or(0.0, |l| l.size);
+        }
+    }
+    if fill.shares > EPS {
+        fill.avg_yes = yes_notional / fill.shares;
+        fill.avg_no = no_notional / fill.shares;
+    }
+    fill
+}
+
+/// The two legs of a locked position in one direction: the asks a taker lifts for
+/// the YES leg and for the NO leg, each best first, with the fee of its venue.
+pub struct Legs {
+    pub yes: Vec<Level>,
+    pub yes_fee: Fee,
+    pub no: Vec<Level>,
+    pub no_fee: Fee,
+}
+
+impl Legs {
+    pub fn new(
+        dir: Direction,
+        predict: &Book,
+        poly: &Book,
+        predict_fee: Fee,
+        poly_fee: Fee,
+    ) -> Legs {
+        match dir {
+            Direction::PredictYes => Legs {
+                yes: predict.asks.clone(),
+                yes_fee: predict_fee,
+                no: poly.no_asks(),
+                no_fee: poly_fee,
+            },
+            Direction::PolyYes => Legs {
+                yes: poly.asks.clone(),
+                yes_fee: poly_fee,
+                no: predict.no_asks(),
+                no_fee: predict_fee,
+            },
+        }
+    }
+
+    /// What a taker can lock in by walking both legs while each extra share pays.
+    pub fn walk(&self) -> Fill {
+        walk(&self.yes, self.yes_fee, &self.no, self.no_fee, 0.0)
+    }
+}
+
+/// Walks the books of both venues in one direction.
+pub fn walk_direction(
+    dir: Direction,
+    predict: &Book,
+    poly: &Book,
+    predict_fee: Fee,
+    poly_fee: Fee,
+) -> Fill {
+    Legs::new(dir, predict, poly, predict_fee, poly_fee).walk()
+}
+
+/// Simple annualisation of a return earned over `days`. Positions resolving within
+/// a day are annualised as one day, so a late resolution cannot inflate the figure.
+pub fn annualized(roi: f64, days: f64) -> f64 {
+    roi * 365.0 / days.max(1.0)
+}
+
+/// Prices at which a resting (maker, fee-free) Predict order can be hedged at
+/// break-even by taking on Polymarket the moment it fills.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+pub struct Hedge {
+    /// Highest YES bid on Predict whose fill can be covered by buying NO on Polymarket.
+    pub bid_max: Option<f64>,
+    /// Lowest YES ask on Predict whose fill can be covered by buying YES on Polymarket.
+    pub ask_min: Option<f64>,
+    /// Profit per share of joining Predict's best bid: `bid_max - best bid`.
+    pub buy_edge: Option<f64>,
+    /// Profit per share of joining Predict's best ask: `best ask - ask_min`.
+    pub sell_edge: Option<f64>,
+}
+
+impl Hedge {
+    /// The better of the two maker edges, with whether it is the buy side.
+    pub fn best(&self) -> Option<(f64, bool)> {
+        match (self.buy_edge, self.sell_edge) {
+            (Some(b), Some(s)) => Some(if s > b { (s, false) } else { (b, true) }),
+            (Some(b), None) => Some((b, true)),
+            (None, Some(s)) => Some((s, false)),
+            (None, None) => None,
+        }
+    }
+}
+
+pub fn hedge(predict: &Top, poly: &Top, poly_fee: Fee) -> Hedge {
+    // Bought YES at b on Predict, cover with NO at 1 - poly.bid: b + cost(NO) <= 1.
+    let bid_max = poly.bid.map(|b| 1.0 - poly_fee.unit_cost(complement(b)));
+    // Bought NO at 1 - a on Predict, cover with YES at poly.ask: (1 - a) + cost(YES) <= 1.
+    let ask_min = poly.ask.map(|a| poly_fee.unit_cost(a));
+    Hedge {
+        bid_max,
+        ask_min,
+        buy_edge: bid_max.zip(predict.bid).map(|(max, bid)| max - bid),
+        sell_edge: ask_min.zip(predict.ask).map(|(min, ask)| ask - min),
+    }
+}
+
+/// How a Predict market's two outcomes line up with its Polymarket twin's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Alignment {
+    /// Same order, and the outcome names agree.
+    SameByName,
+    /// Same order assumed: the names are spelled too differently to compare.
+    SameByIndex,
+    /// Opposite order, by name: Predict's first outcome is Polymarket's second.
+    Reversed,
+}
+
+/// Compares outcome names to find which Polymarket outcome is Predict's first one.
+/// Predict copies Polymarket's order, so names are only used to catch a reversal.
+pub fn align_outcomes(predict: [&str; 2], poly: [&str; 2]) -> Alignment {
+    let norm = |s: &str| {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect::<String>()
+    };
+    let (p, m) = (
+        [norm(predict[0]), norm(predict[1])],
+        [norm(poly[0]), norm(poly[1])],
+    );
+    // "Over 2.5" and "Over" name the same outcome, as do "Yes" and "yes".
+    let agree =
+        |a: &str, b: &str| a.len().min(b.len()) >= 2 && (a.starts_with(b) || b.starts_with(a));
+    let hits = |x: bool, y: bool| u8::from(x) + u8::from(y);
+    let straight = hits(agree(&p[0], &m[0]), agree(&p[1], &m[1]));
+    let crossed = hits(agree(&p[0], &m[1]), agree(&p[1], &m[0]));
+    // One matching name is enough when nothing points the other way: sports markets
+    // often abbreviate one team ("WPG" for "Jets") and spell the other alike ("UTAH").
+    if straight > crossed {
+        Alignment::SameByName
+    } else if crossed > straight {
+        Alignment::Reversed
+    } else {
+        Alignment::SameByIndex
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PREDICT: Fee = Fee::Predict { bps: 200.0 };
+    const POLY: Fee = Fee::Polymarket {
+        rate: 0.05,
+        exponent: 1.0,
+    };
+    const FREE: Fee = Fee::Polymarket {
+        rate: 0.0,
+        exponent: 1.0,
+    };
+
+    fn close(a: f64, b: f64) {
+        assert!((a - b).abs() < 1e-9, "{a} != {b}");
+    }
+
+    fn lv(price: f64, size: f64) -> Level {
+        Level { price, size }
+    }
+
+    fn top(bid: f64, ask: f64) -> Top {
+        Top {
+            bid: Some(bid),
+            bid_size: None,
+            ask: Some(ask),
+            ask_size: None,
+        }
+    }
+
+    #[test]
+    fn predict_fee_matches_the_documented_examples() {
+        // Predict docs: 100 shares at 0.50 with a 200 bps fee pay 50 USDT for 98 shares.
+        close(PREDICT.net_per_gross(0.50) * 100.0, 98.0);
+        // ...and at 0.99 they pay 99 USDT for about 99.9798 shares.
+        assert!((PREDICT.net_per_gross(0.99) * 100.0 - 99.9798).abs() < 1e-4);
+        // So one net share at 0.50 costs 0.50 / 0.98.
+        close(PREDICT.unit_cost(0.50), 0.5 / 0.98);
+    }
+
+    #[test]
+    fn polymarket_fee_matches_the_documented_table() {
+        // Polymarket docs, 100 shares at rate 0.05: $1.25 at 0.50, $0.80 at 0.20 and at 0.80.
+        close(POLY.per_share(0.50) * 100.0, 1.25);
+        close(POLY.per_share(0.20) * 100.0, 0.80);
+        close(POLY.per_share(0.80) * 100.0, 0.80);
+        // ...and at rate 0.01: $0.21 at 0.30.
+        close(
+            Fee::Polymarket {
+                rate: 0.01,
+                exponent: 1.0,
+            }
+            .per_share(0.30)
+                * 100.0,
+            0.21,
+        );
+        close(FREE.unit_cost(0.37), 0.37);
+    }
+
+    #[test]
+    fn complement_does_not_leak_floating_point() {
+        assert_eq!(complement(0.62), 0.38);
+        assert_eq!(complement(0.989), 0.011);
+        assert_eq!(complement(0.001), 0.999);
+    }
+
+    #[test]
+    fn book_is_sorted_and_cleaned() {
+        let book = Book::new(
+            vec![lv(0.40, 10.0), lv(0.45, 5.0), lv(0.0, 9.0), lv(0.30, 0.0)],
+            vec![
+                lv(0.60, 1.0),
+                lv(0.50, 2.0),
+                lv(1.0, 3.0),
+                lv(f64::NAN, 3.0),
+            ],
+        );
+        assert_eq!(book.bids, vec![lv(0.45, 5.0), lv(0.40, 10.0)]);
+        assert_eq!(book.asks, vec![lv(0.50, 2.0), lv(0.60, 1.0)]);
+        assert_eq!(book.no_asks(), vec![lv(0.55, 5.0), lv(0.60, 10.0)]);
+        assert_eq!(book.top().mid(), Some(0.475));
+    }
+
+    #[test]
+    fn top_edge_picks_the_crossing_direction() {
+        // Predict offers YES at 0.985 while Polymarket bids 0.989: buy YES on Predict, NO on Polymarket.
+        let (predict, poly) = (top(0.984, 0.985), top(0.989, 0.990));
+        let edge = best_top_edge(
+            &predict,
+            &poly,
+            PREDICT,
+            Fee::Polymarket {
+                rate: 0.01,
+                exponent: 1.0,
+            },
+        )
+        .unwrap();
+        assert_eq!(edge.dir, Direction::PredictYes);
+        close(edge.yes_price, 0.985);
+        close(edge.no_price, 0.011);
+        close(edge.gross, 0.004);
+        // fees: Predict 2% of min(p, 1-p) grossed up, Polymarket 0.01 * p * (1-p).
+        let expected = 1.0 - 0.985 / (1.0 - 0.02 * 0.015 / 0.985) - (0.011 + 0.01 * 0.011 * 0.989);
+        close(edge.net, expected);
+        assert!(edge.net > 0.0035 && edge.net < 0.004);
+
+        // The other way round the books do not cross.
+        let other = top_edge(Direction::PolyYes, &predict, &poly, PREDICT, POLY).unwrap();
+        assert!(other.gross < 0.0);
+    }
+
+    #[test]
+    fn top_edge_needs_both_legs() {
+        let predict = Top {
+            bid: None,
+            bid_size: None,
+            ask: Some(0.30),
+            ask_size: None,
+        };
+        let poly = Top {
+            bid: None,
+            bid_size: None,
+            ask: Some(0.20),
+            ask_size: None,
+        };
+        assert_eq!(best_top_edge(&predict, &poly, PREDICT, POLY), None);
+        let poly = top(0.35, 0.36);
+        let edge = best_top_edge(&predict, &poly, PREDICT, POLY).unwrap();
+        assert_eq!(edge.dir, Direction::PredictYes);
+        close(edge.gross, 0.05);
+    }
+
+    #[test]
+    fn walk_stops_where_the_edge_runs_out() {
+        // YES asks at 0.40 x100 then 0.45 x100; NO asks at 0.50 x150 then 0.56 x100. No fees.
+        let yes = [lv(0.40, 100.0), lv(0.45, 100.0)];
+        let no = [lv(0.50, 150.0), lv(0.56, 100.0)];
+        let fill = walk(&yes, FREE, &no, FREE, 0.0);
+        // 100 @ (0.40 + 0.50) = +10, then 50 @ (0.45 + 0.50) = +2.5, then 0.45 + 0.56 > 1 stops.
+        close(fill.shares, 150.0);
+        close(fill.profit, 12.5);
+        close(fill.cost, 137.5);
+        close(fill.avg_yes, (100.0 * 0.40 + 50.0 * 0.45) / 150.0);
+        close(fill.avg_no, 0.50);
+        close(fill.roi().unwrap(), 12.5 / 137.5);
+    }
+
+    #[test]
+    fn walk_takes_nothing_without_an_edge() {
+        let fill = walk(&[lv(0.50, 100.0)], FREE, &[lv(0.50, 100.0)], FREE, 0.0);
+        assert_eq!(fill, Fill::default());
+        assert_eq!(fill.roi(), None);
+        assert_eq!(walk(&[], FREE, &[lv(0.1, 5.0)], FREE, 0.0), Fill::default());
+    }
+
+    #[test]
+    fn walk_accounts_for_fees_taken_in_shares() {
+        // Buying 100 YES on Predict at 0.50 nets 98 shares, so only 98 pairs can be locked.
+        let fill = walk(&[lv(0.50, 100.0)], PREDICT, &[lv(0.40, 1000.0)], FREE, 0.0);
+        close(fill.shares, 98.0);
+        // 50 USD for the YES leg plus 98 * 0.40 for the NO leg.
+        close(fill.cost, 50.0 + 98.0 * 0.40);
+        close(fill.profit, 98.0 - fill.cost);
+    }
+
+    #[test]
+    fn walk_direction_uses_the_mirrored_book() {
+        let predict = Book::new(vec![lv(0.30, 50.0)], vec![lv(0.32, 80.0)]);
+        let poly = Book::new(vec![lv(0.36, 60.0)], vec![lv(0.37, 40.0)]);
+        // YES on Predict at 0.32, NO on Polymarket at 1 - 0.36 = 0.64: 4c gross on 60 shares.
+        let a = walk_direction(
+            Direction::PredictYes,
+            &predict,
+            &poly,
+            Fee::Predict { bps: 0.0 },
+            FREE,
+        );
+        close(a.shares, 60.0);
+        close(a.profit, 60.0 * 0.04);
+        // YES on Polymarket at 0.37, NO on Predict at 0.70: no edge.
+        let b = walk_direction(
+            Direction::PolyYes,
+            &predict,
+            &poly,
+            Fee::Predict { bps: 0.0 },
+            FREE,
+        );
+        assert_eq!(b, Fill::default());
+    }
+
+    #[test]
+    fn hedge_bounds_bracket_the_polymarket_book() {
+        let (predict, poly) = (top(0.48, 0.52), top(0.495, 0.505));
+        let h = hedge(&predict, &poly, FREE);
+        close(h.bid_max.unwrap(), 0.495);
+        close(h.ask_min.unwrap(), 0.505);
+        close(h.buy_edge.unwrap(), 0.015);
+        close(h.sell_edge.unwrap(), 0.015);
+        // With a fee the bounds move against the maker.
+        let h = hedge(&predict, &poly, POLY);
+        assert!(h.bid_max.unwrap() < 0.495 && h.ask_min.unwrap() > 0.505);
+        // Joining a Predict bid above the hedge price loses money.
+        let h = hedge(&top(0.50, 0.51), &poly, FREE);
+        close(h.buy_edge.unwrap(), -0.005);
+        assert_eq!(h.best().map(|(_, buy)| buy), Some(false));
+    }
+
+    #[test]
+    fn annualized_floors_at_one_day() {
+        close(annualized(0.01, 36.5), 0.1);
+        close(annualized(0.01, 0.1), 3.65);
+        close(annualized(0.01, -5.0), 3.65);
+    }
+
+    #[test]
+    fn outcomes_align_by_name_or_fall_back_to_index() {
+        assert_eq!(
+            align_outcomes(["Yes", "No"], ["Yes", "No"]),
+            Alignment::SameByName
+        );
+        assert_eq!(
+            align_outcomes(["Over 2.5", "Under 2.5"], ["Over", "Under"]),
+            Alignment::SameByName
+        );
+        assert_eq!(
+            align_outcomes(["No", "Yes"], ["Yes", "No"]),
+            Alignment::Reversed
+        );
+        assert_eq!(
+            align_outcomes(["Under 2.5", "Over 2.5"], ["Over", "Under"]),
+            Alignment::Reversed
+        );
+        // One name in common settles it either way.
+        assert_eq!(
+            align_outcomes(["WPG", "UTAH"], ["Jets", "Utah"]),
+            Alignment::SameByName
+        );
+        assert_eq!(
+            align_outcomes(["UTAH", "WPG"], ["Jets", "Utah"]),
+            Alignment::Reversed
+        );
+        // Nothing in common: trust the order.
+        assert_eq!(
+            align_outcomes(["BOS", "CHA"], ["Celtics", "Hornets"]),
+            Alignment::SameByIndex
+        );
+        assert_eq!(
+            align_outcomes(["Y", "N"], ["Yes", "No"]),
+            Alignment::SameByIndex
+        );
+    }
+}
