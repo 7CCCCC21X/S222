@@ -65,6 +65,16 @@ export function outcomesOf(row, venue = "predict") {
   return Array.isArray(row.outcomes) ? row.outcomes : row.outcomes[venue];
 }
 
+/**
+ * A venue's own page for a market. Predict's site has a Chinese edition under
+ * `/zh-cn`, which is where a reader of Chinese titles is sent.
+ */
+export function venueUrl(market, venue) {
+  const url = market[venue].url;
+  if (venue !== "predict" || current !== "zh") return url;
+  return url.replace("//predict.fun/market/", "//predict.fun/zh-cn/market/");
+}
+
 // ── Predict Points ─────────────────────────────────────────────────────────
 
 /** What a resting order needs to earn points on a market, in a few words: "价差 ≤ 6¢ · ≥ 100 份". */

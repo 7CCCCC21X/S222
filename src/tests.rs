@@ -227,7 +227,7 @@ async fn predict_translations(
     assert_eq!(query["languages"], "zh-CN");
     let translations = match slug.as_str() {
         "slug-1" => json!({ "zh-CN": {
-            "category": { "title": "第一件事", "shortTitle": null },
+            "category": { "title": "2028 年大事件", "shortTitle": null },
             "markets": [{ "id": 1, "title": "第一", "question": "第一件事会发生吗？", "description": "",
                           "outcomes": [{ "index": 1, "name": "是" }, { "index": 2, "name": "否" }] }],
         }}),
@@ -719,6 +719,15 @@ async fn chinese_titles_are_fetched_served_and_searchable() {
     assert_eq!(total("q=%E7%AC%AC%E4%B8%80").await, 1);
     assert_eq!(total("q=first").await, 1);
     assert_eq!(total("q=%E7%AC%AC%E4%BA%8C").await, 0);
+    // And by the title of the event it belongs to, typed with the spaces Predict
+    // puts around numbers ("2028 年大事件") or without them, or by the event's slug.
+    assert_eq!(total("q=2028%E5%B9%B4%E5%A4%A7%E4%BA%8B%E4%BB%B6").await, 1);
+    assert_eq!(
+        total("q=2028+%E5%B9%B4%E5%A4%A7%E4%BA%8B%E4%BB%B6").await,
+        1
+    );
+    assert_eq!(total("q=slug-1").await, 1);
+    assert_eq!(total("q=2029%E5%B9%B4%E5%A4%A7%E4%BA%8B%E4%BB%B6").await, 0);
 
     let (_, zh) = get_json(&format!("{api}/api/titles?lang=zh")).await;
     assert_eq!(

@@ -503,6 +503,16 @@ function marketCell(row) {
   return h("td", { class: "market" }, title, h("div", { class: "tags" }, tagsOf(row, { points: false })));
 }
 
+/** Why the list is empty, as far as this page can tell. */
+function emptyMessage() {
+  // A search in Chinese only finds markets whose Chinese title has been fetched.
+  const waiting = status?.translations?.waiting ?? 0;
+  if (waiting > 0 && /[^\x00-\x7f]/.test(filters.q)) {
+    return `暂时没有搜到。中文标题还在抓取（还剩 ${count(waiting)} 个事件），抓到后这里会自动出现；也可以先用英文搜索。`;
+  }
+  return "没有符合当前筛选的市场。放宽条件或点「重置筛选」试试。";
+}
+
 function renderTable() {
   const mode = MODES[filters.mode];
   $("#table-sub").textContent = mode.note;
@@ -524,7 +534,7 @@ function renderTable() {
       mode.columns.map((key) => h("td", { class: COLUMNS[key].left ? "left" : null }, COLUMNS[key].cell(row))),
     );
   });
-  const message = dataMode === filters.mode ? "没有符合当前筛选的市场。放宽条件或点「重置筛选」试试。" : "正在读取…";
+  const message = dataMode === filters.mode ? emptyMessage() : "正在读取…";
   const empty = h("tr", { class: "empty-row" }, h("td", { colspan: mode.columns.length + 1 }, message));
   $("#pairs tbody").replaceChildren(...(body.length ? body : [empty]));
 

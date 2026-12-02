@@ -19,7 +19,7 @@ use tower_http::compression::CompressionLayer;
 use crate::arb::{self, Book, Direction, Fee, Legs, Level, Top};
 use crate::model::{Depth, Group, MIN_COUNTED_PROFIT, Pair, PairState, Reward, RewardSpan, Solo};
 use crate::scanner::App;
-use crate::translate::Translated;
+use crate::translate::{Translated, Translations};
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 /// The dashboard's files, compiled into the binary: `(name, content type, body)`.
@@ -314,7 +314,10 @@ async fn status(State(ctx): State<Ctx>) -> Json<Value> {
             "predict_open": c.predict_open,
             "linked": c.linked,
         })),
-        "translations": app.cfg.translate_titles.then(|| json!({ "markets": app.translations().len() })),
+        "translations": app.cfg.translate_titles.then(|| {
+            let translations = app.translations();
+            json!({ "markets": translations.len(), "waiting": translations.waiting_count() })
+        }),
         "catalog_pages": health.catalog_pages,
         "prices": snapshot.as_ref().map(|s| json!({
             "at": s.at,
@@ -413,25 +416,90 @@ impl Fixtures {
     }
 }
 
-/// The words of a search, lower-cased. A title matches when it holds all of them.
-fn search_words(raw: &Option<String>) -> Vec<String> {
-    raw.as_deref()
-        .unwrap_or_default()
-        .split_whitespace()
-        .map(str::to_lowercase)
+/// What a reader typed into the search box: words that must all be found in what
+/// is written about a market, in any of its texts and in any order.
+struct Search {
+    words: Vec<String>,
+    /// Whether a word holds anything beyond ASCII, Chinese in practice.
+    beyond_ascii: bool,
+}
+
+impl Search {
+    fn parse(raw: &Option<String>) -> Search {
+        let words: Vec<String> = raw
+            .as_deref()
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(fold)
+            .collect();
+        let beyond_ascii = words.iter().any(|word| !word.is_ascii());
+        Search {
+            words,
+            beyond_ascii,
+        }
+    }
+
+    /// Whether every word is found in the texts of one market: its question in
+    /// either language, the title of the event it belongs to, that event's slug.
+    fn finds<'a>(&self, texts: impl IntoIterator<Item = &'a str>) -> bool {
+        if self.words.is_empty() {
+            return true;
+        }
+        let spaced = texts.into_iter().map(fold).collect::<Vec<_>>().join("\n");
+        if !self.beyond_ascii {
+            return self.words.iter().all(|word| spaced.contains(word.as_str()));
+        }
+        // Chinese runs on without spaces, yet translations set numbers and Latin
+        // words apart with them ("赢得 2028 年民主党…"), and a reader typing or
+        // pasting the same thing may not. Words with Chinese in them are
+        // therefore looked for with the spaces taken out of the text.
+        let compact: String = spaced
+            .chars()
+            .filter(|c| *c == '\n' || !c.is_whitespace())
+            .collect();
+        self.words.iter().all(|word| {
+            let text = if word.is_ascii() { &spaced } else { &compact };
+            text.contains(word.as_str())
+        })
+    }
+}
+
+/// Lower-cases a text and evens out the full-width forms of ASCII characters
+/// ("？", "：", "２０２８"), which Chinese text mixes freely with the plain ones.
+fn fold(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(u32::from(c) - 0xfee0).unwrap_or(c),
+            '\u{3000}' => ' ',
+            _ => c,
+        })
+        .flat_map(char::to_lowercase)
         .collect()
 }
 
-/// Whether the original title or its translation holds every word.
-fn title_matches(words: &[String], original: &str, translated: Option<&Translated>) -> bool {
-    if words.is_empty() {
-        return true;
-    }
-    let holds = |title: &str| {
-        let title = title.to_lowercase();
-        words.iter().all(|word| title.contains(word.as_str()))
-    };
-    holds(original) || translated.is_some_and(|t| holds(&t.question))
+/// The texts a pair can be searched by.
+fn pair_texts<'a>(pair: &'a Pair, translations: &'a Translations) -> [&'a str; 5] {
+    [
+        pair.question.as_str(),
+        pair.poly_question.as_str(),
+        pair.category_slug.as_str(),
+        translations
+            .get(pair.id)
+            .map_or("", |translated| translated.question.as_str()),
+        translations.category(&pair.category_slug).unwrap_or(""),
+    ]
+}
+
+/// The texts a Predict-only market can be searched by.
+fn solo_texts<'a>(solo: &'a Solo, translations: &'a Translations) -> [&'a str; 4] {
+    [
+        solo.question.as_str(),
+        solo.category_slug.as_str(),
+        translations
+            .get(solo.id)
+            .map_or("", |translated| translated.question.as_str()),
+        translations.category(&solo.category_slug).unwrap_or(""),
+    ]
 }
 
 fn wants_chinese(lang: &Option<String>) -> bool {
@@ -642,7 +710,7 @@ async fn pairs(State(ctx): State<Ctx>, Query(query): Query<PairsQuery>) -> Json<
     };
     let now_secs = now_ms() / 1000;
 
-    let words = search_words(&query.q);
+    let search = Search::parse(&query.q);
     let groups = groups_of(&query.groups);
     let (min_net, min_profit, min_apy) = (
         number(&query.min_net),
@@ -685,11 +753,7 @@ async fn pairs(State(ctx): State<Ctx>, Query(query): Query<PairsQuery>) -> Json<
                 && groups.as_ref().is_none_or(|g| g.contains(&pair.group))
                 && min_volume.is_none_or(|min| pair.predict_volume24h >= min)
                 && min_liquidity.is_none_or(|min| pair.poly_liquidity >= min)
-                && title_matches(
-                    &words,
-                    &pair.question,
-                    translations.get(pair.id).map(Arc::as_ref),
-                )
+                && search.finds(pair_texts(pair, &translations))
         })
         .map(|(pair, state)| Row::new(pair, state, now_secs))
         .filter(|row| {
@@ -846,7 +910,7 @@ async fn solos(State(ctx): State<Ctx>, Query(query): Query<SoloQuery>) -> Json<V
     let Some(snapshot) = ctx.app.snapshot() else {
         return Json(json!({ "at": null, "total": 0, "rows": [], "summary": null }));
     };
-    let words = search_words(&query.q);
+    let search = Search::parse(&query.q);
     let groups = groups_of(&query.groups);
     let (min_volume, max_width) = (number(&query.min_predict_volume), number(&query.max_width));
     let two_sided = flag(&query.two_sided, false);
@@ -869,11 +933,7 @@ async fn solos(State(ctx): State<Ctx>, Query(query): Query<SoloQuery>) -> Json<V
                 && groups.as_ref().is_none_or(|g| g.contains(&solo.group))
                 && min_volume.is_none_or(|min| solo.volume24h >= min)
                 && max_width.is_none_or(|max| spread(top).is_some_and(|width| width <= max + 1e-9))
-                && title_matches(
-                    &words,
-                    &solo.question,
-                    translations.get(solo.id).map(Arc::as_ref),
-                )
+                && search.finds(solo_texts(solo, &translations))
         })
         .map(|(solo, top)| (solo, top, solo.reward.active(now_secs)))
         .filter(|(_, _, reward)| {
@@ -1267,6 +1327,35 @@ mod tests {
             serde_json::to_string(&json!(round(0.1 + 0.2, 5))).unwrap(),
             "0.3"
         );
+    }
+
+    #[test]
+    fn search_reads_past_spacing_and_looks_at_every_text() {
+        // A market as it is searched: both questions, its event's slug and translated title.
+        let texts = [
+            "Will Gavin Newsom win the 2028 Democratic presidential nomination?",
+            "democratic-presidential-nominee-2028",
+            "加文·纽森会赢得 2028 年民主党总统候选人提名吗？",
+            "2028年民主党总统候选人",
+        ];
+        let finds = |query: &str| Search::parse(&Some(query.to_string())).finds(texts);
+        // The event's title as Predict's page shows it.
+        assert!(finds("2028年民主党总统候选人"));
+        // The question, with the spaces Predict sets around the year or without them.
+        assert!(finds("会赢得2028年民主党总统候选人提名"));
+        assert!(finds("纽森会赢得 2028 年民主党"));
+        // Words may come from different texts: a name from one, the event from another.
+        assert!(finds("newsom 民主党") && finds("纽森 nominee"));
+        assert!(finds("Democratic Presidential Nominee 2028"));
+        // Full-width punctuation and digits read like the plain ones.
+        assert!(finds("提名吗?") && finds("２０２８年民主党"));
+        assert!(!finds("共和党") && !finds("newsom vance") && !finds("2029年民主党"));
+        // Latin words are only found as written, never across a space.
+        assert!(finds("win the") && !finds("winthe"));
+
+        let nothing = Search::parse(&Some("  ".into()));
+        assert!(nothing.finds([""]) && Search::parse(&None).finds(texts));
+        assert_eq!(fold("ＡＢＣ：１２３？　x"), "abc:123? x");
     }
 
     #[test]

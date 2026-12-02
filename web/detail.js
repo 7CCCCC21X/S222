@@ -4,7 +4,7 @@
 
 import { $, h, cents, signedCents, usd, usdWhole, usdCompact, pct, count, daysLeft, dateTime, dateTimeYear, clock, monthDay, niceTicks, timeTicks } from "./util.js";
 import { SeriesChart, timeReadout } from "./charts.js";
-import { GROUPS, VENUES, venueKey, titleOf, otherTitleOf, outcomesOf, tagsOf, rewardTerms, rewardState, rewardNext } from "./labels.js";
+import { GROUPS, VENUES, venueKey, venueUrl, titleOf, otherTitleOf, outcomesOf, tagsOf, rewardTerms, rewardState, rewardNext } from "./labels.js";
 
 const RANGES = { "1d": "1 天", "1w": "1 周", "1m": "1 月" };
 /** Price levels shown on each side of a book. */
@@ -117,7 +117,7 @@ function renderHeader(market, venues) {
   $("#drawer-tags").replaceChildren(...tagsOf(market));
   $("#drawer-links").replaceChildren(
     ...venues.map((venue) =>
-      h("a", { class: "venue-link", href: market[venue].url, target: "_blank", rel: "noopener noreferrer" }, venueKey(venue), `在 ${VENUES[venue]} 打开 ↗`),
+      h("a", { class: "venue-link", href: venueUrl(market, venue), target: "_blank", rel: "noopener noreferrer" }, venueKey(venue), `在 ${VENUES[venue]} 打开 ↗`),
     ),
   );
 }

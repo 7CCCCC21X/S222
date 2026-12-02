@@ -57,7 +57,7 @@
             <circle cx="7" cy="7" r="5" fill="none" stroke="currentColor" stroke-width="1.6" />
             <path d="M11 11l3.5 3.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
           </svg>
-          <input id="f-q" type="search" placeholder="搜索市场（中文或英文）" autocomplete="off" aria-label="搜索市场" />
+          <input id="f-q" type="search" placeholder="搜索市场或事件（中文或英文）" autocomplete="off" aria-label="搜索市场或事件" title="可以直接粘贴 Predict 页面上的事件标题，例如「2028年民主党总统候选人」" />
         </label>
         <div class="menu" id="groups-menu">
           <button type="button" id="groups-btn" aria-haspopup="true" aria-expanded="false">分类：全部</button>
@@ -197,7 +197,7 @@
             <b>Predict 积分：</b>「积分已激活」指 Predict 给这个市场开的奖励期正在进行，每小时发放固定数量的积分（PP），由符合条件的挂单分享。计分有两个门槛：买一卖一相差不能超过价差上限（多数市场是 6¢），单笔挂单不少于最低份数（多数是 100 份）；价差超过上限时这个市场暂停计分，列表里会标出来。每个视图都有「积分 PP/时」一列，点表头可以按它排序；已经排好的下一期（比如比赛盘开赛后升高的那一期）会写在下面一行。奖励期的起止和门槛都读自 Predict 的接口，随目录每 15 分钟更新一次，比赛改期时可能晚这么久才跟上。
           </p>
           <p>
-            <b>中文标题：</b>用的是 Predict 官方提供的翻译，后台按接口限额逐个事件抓取，正在看的行优先，其余陆续补齐；还没抓到的、以及 Predict 没有翻译的（少数，多为电竞对局）显示英文原文。Polymarket 没有翻译，两边是同一个问题，所以共用一份。搜索时中英文都能匹配；显示中文时，鼠标悬停在标题上或点开详情可以看到英文原文。
+            <b>中文标题：</b>用的是 Predict 官方提供的翻译，后台按接口限额逐个事件抓取，正在看的行优先，其余陆续补齐；还没抓到的、以及 Predict 没有翻译的（少数，多为电竞对局）显示英文原文。Polymarket 没有翻译，两边是同一个问题，所以共用一份。搜索时中英文都能匹配，除了每个市场自己的问题，也会匹配它所属事件的标题（可以直接粘贴 Predict 页面上的事件名），多个词用空格分开，空格有无不影响中文匹配；显示中文时，鼠标悬停在标题上或点开详情可以看到英文原文。
           </p>
           <p>
             <b>务必自己核对：</b>两边的结算规则和数据源可能不完全一致；两条腿无法原子成交，先成交的一边有敞口；资金分别锁在 BNB Chain（USDT）和 Polygon（USDC）直到结算；最小下单量、滑点、提款与跨链成本都未计入。本页只读取公开行情，不构成投资建议。

@@ -59,15 +59,30 @@ struct Asked {
 #[derive(Debug, Default)]
 pub struct Translations {
     markets: HashMap<u64, Arc<Translated>>,
+    /// The translated title of each category: the event its markets belong to,
+    /// which is what a reader copies from Predict's page to look it up here.
+    categories: HashMap<String, String>,
     asked: HashMap<String, Asked>,
     /// Categories a visitor is waiting for, most recently requested first.
     urgent: VecDeque<String>,
     failures: HashMap<String, u8>,
+    /// Categories the background loop has still to ask for.
+    backlog: usize,
 }
 
 impl Translations {
     pub fn get(&self, market_id: u64) -> Option<&Arc<Translated>> {
         self.markets.get(&market_id)
+    }
+
+    /// The translated title of a category, by its slug.
+    pub fn category(&self, slug: &str) -> Option<&str> {
+        self.categories.get(slug).map(String::as_str)
+    }
+
+    /// Categories still waiting to be asked for, on a visitor's behalf or not.
+    pub fn waiting_count(&self) -> usize {
+        self.backlog + self.urgent.len()
     }
 
     /// Markets with a translated title.
@@ -114,6 +129,9 @@ impl Translations {
         self.failures.remove(slug);
         self.urgent.retain(|queued| queued != slug);
         if let Some(category) = category {
+            if let Some(title) = &category.title {
+                self.categories.insert(slug.to_string(), title.clone());
+            }
             for market in &category.markets {
                 if let Some(question) = wording(category.title.as_deref(), market) {
                     let translated = Translated {
@@ -158,6 +176,8 @@ impl Translations {
     fn retain(&mut self, catalog: &Catalog) {
         let (ids, slugs): (HashSet<u64>, HashSet<&str>) = markets(catalog).unzip();
         self.markets.retain(|id, _| ids.contains(id));
+        self.categories
+            .retain(|slug, _| slugs.contains(slug.as_str()));
         self.asked.retain(|slug, _| slugs.contains(slug.as_str()));
         self.failures
             .retain(|slug, _| slugs.contains(slug.as_str()));
@@ -269,11 +289,15 @@ pub async fn run(app: Arc<App>) {
                 catching_up.get_or_insert(0);
             }
         }
-        let next = app
-            .translations_mut()
-            .urgent
-            .pop_front()
-            .or_else(|| queue.pop_front());
+        let next = {
+            let mut translations = app.translations_mut();
+            let next = translations
+                .urgent
+                .pop_front()
+                .or_else(|| queue.pop_front());
+            translations.backlog = queue.len();
+            next
+        };
         let Some(slug) = next else {
             if let Some(categories) = catching_up.take() {
                 let markets = app.translations().len();
