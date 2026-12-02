@@ -49,8 +49,8 @@ Polymarket `POST /prices`（一次 250 个 token）。1.2 万对市场一轮约 
 ## 部署到 Railway
 
 1. **准备 Predict API Key。** 主网每个请求都要带 Key：到 <https://developers.predict.fun> 新建应用并生成一个（免费）。Polymarket 的行情接口不需要 Key。
-2. **新建项目。** Railway 控制台 → New Project → Deploy from GitHub repo → 选择本仓库。仓库根目录有 `Dockerfile`，Railway 会自动用它构建（首次约 5 分钟）。
-3. **配置变量。** 服务的 Variables 页添加 `PREDICT_API_KEY`，值为第 1 步的 Key。保存后会自动重新部署。
+2. **新建项目。** Railway 控制台 → New Project → GitHub repo → 选择本仓库。接着选 **Add Variables**（先配变量、再部署）。
+3. **配置变量并部署。** 添加变量 `PREDICT_API_KEY`，值为第 1 步的 Key，然后点画布上方的 **Deploy**。仓库根目录有 `Dockerfile`，Railway 会自动用它构建，首次约 5 分钟。
 4. **开放访问。** 服务的 Settings → Networking → Generate Domain，得到一个 `*.up.railway.app` 网址。
 5. （可选）Settings → Deploy 里把 Healthcheck Path 设为 `/healthz`，之后每次发版都会等新版本就绪再切流量。
 
