@@ -106,8 +106,8 @@ pub struct Pair {
     pub predict_precision: u8,
     pub predict_liquidity: f64,
     pub predict_volume24h: f64,
-    /// Reward points per hour for resting orders, while a reward period runs.
-    pub reward_rate: Option<f64>,
+    /// What Predict pays resting orders on this market.
+    pub reward: Reward,
 
     pub poly_condition_id: String,
     pub poly_question: String,
@@ -132,7 +132,7 @@ pub struct Pair {
 impl Pair {
     /// Joins a Predict market with its Polymarket twin. `None` when either side is
     /// not a plain two-outcome market.
-    pub fn build(market: &Market, twin: &GammaMarket) -> Option<Pair> {
+    pub fn build(market: &Market, twin: &GammaMarket, now_secs: i64) -> Option<Pair> {
         let predict_outcomes = market.outcome_names()?;
         let [first, second] = <[String; 2]>::try_from(twin.outcomes.clone()).ok()?;
         let [first_token, second_token] =
@@ -163,7 +163,7 @@ impl Pair {
             predict_precision: market.decimal_precision.unwrap_or(2),
             predict_liquidity: stats.total_liquidity_usd,
             predict_volume24h: stats.volume24h_usd,
-            reward_rate: reward_rate(market),
+            reward: Reward::build(market, now_secs),
             poly_condition_id: twin.condition_id.clone(),
             poly_question: twin.question.clone(),
             poly_url: twin.url(),
@@ -227,10 +227,86 @@ fn is_resolving(market: &Market) -> bool {
     matches!(market.status.as_str(), "PRICE_PROPOSED" | "PRICE_DISPUTED")
 }
 
-/// Reward points per hour, while a reward period runs.
-fn reward_rate(market: &Market) -> Option<f64> {
-    let period = market.rewards.as_ref()?.current.as_ref()?;
-    Some(period.hourly_rate).filter(|rate| *rate > 0.0)
+/// A span during which resting orders on a market earn Predict Points.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RewardSpan {
+    /// Start and end, in unix seconds. An end that Predict did not give is `i64::MAX`.
+    pub starts: i64,
+    pub ends: i64,
+    /// Points per hour, shared by the orders that qualify.
+    pub rate: f64,
+}
+
+/// What Predict pays resting orders on a market, and what it asks of them.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Reward {
+    /// The periods that had not ended when the catalog was built, earliest first.
+    pub spans: Vec<RewardSpan>,
+    /// How far apart, in USD, the best bid and ask may be for the market to count.
+    pub max_spread: Option<f64>,
+    /// How many shares an order needs to count.
+    pub min_shares: Option<f64>,
+}
+
+impl Reward {
+    /// Reads a market's reward schedule as of `now_secs`, dropping what is over.
+    pub fn build(market: &Market, now_secs: i64) -> Reward {
+        let mut spans: Vec<RewardSpan> = Vec::new();
+        if let Some(rewards) = &market.rewards {
+            spans.extend(rewards.schedule.iter().filter_map(|period| {
+                Some(RewardSpan {
+                    starts: period.starts_at?,
+                    ends: period.ends_at?,
+                    rate: period.hourly_rate,
+                })
+            }));
+            spans.retain(|span| span.rate > 0.0 && span.ends > now_secs);
+            // What Predict calls current is running now, whether or not the
+            // schedule says so too.
+            let scheduled = spans.iter().any(|span| span.starts <= now_secs);
+            let current = rewards.current.as_ref().filter(|c| c.hourly_rate > 0.0);
+            if let Some(current) = current.filter(|_| !scheduled) {
+                let ends = current.ends_at.unwrap_or(i64::MAX);
+                if ends > now_secs {
+                    spans.push(RewardSpan {
+                        starts: current.starts_at.unwrap_or(now_secs).min(now_secs),
+                        ends,
+                        rate: current.hourly_rate,
+                    });
+                }
+            }
+            spans.sort_by_key(|span| span.starts);
+        }
+        Reward {
+            spans,
+            max_spread: market.spread_threshold.filter(|max| *max > 0.0),
+            min_shares: market.share_threshold.filter(|min| *min > 0.0),
+        }
+    }
+
+    /// The period running at `now_secs`, if one is.
+    pub fn active(&self, now_secs: i64) -> Option<RewardSpan> {
+        self.spans
+            .iter()
+            .copied()
+            .find(|span| span.starts <= now_secs && now_secs < span.ends)
+    }
+
+    /// The next period to start after `now_secs`. Fixtures usually have one: the
+    /// rate steps up at kick-off.
+    pub fn upcoming(&self, now_secs: i64) -> Option<RewardSpan> {
+        self.spans
+            .iter()
+            .copied()
+            .find(|span| span.starts > now_secs)
+    }
+
+    /// Whether a book quoted like this is tight enough to count towards rewards.
+    /// `None` when one side has no quote, so there is no spread to judge.
+    pub fn counts(&self, top: &Top) -> Option<bool> {
+        let width = top.ask? - top.bid?;
+        Some(self.max_spread.is_none_or(|max| width <= max + 1e-9))
+    }
 }
 
 /// A market that only Predict lists: nothing to compare it with, but a book to quote on.
@@ -251,12 +327,12 @@ pub struct Solo {
     pub precision: u8,
     pub liquidity: f64,
     pub volume24h: f64,
-    pub reward_rate: Option<f64>,
+    pub reward: Reward,
 }
 
 impl Solo {
     /// `None` when the market is not a plain two-outcome one.
-    pub fn build(market: &Market) -> Option<Solo> {
+    pub fn build(market: &Market, now_secs: i64) -> Option<Solo> {
         let stats = market.stats.unwrap_or_default();
         Some(Solo {
             id: market.id,
@@ -272,7 +348,7 @@ impl Solo {
             precision: market.decimal_precision.unwrap_or(2),
             liquidity: stats.total_liquidity_usd,
             volume24h: stats.volume24h_usd,
-            reward_rate: reward_rate(market),
+            reward: Reward::build(market, now_secs),
         })
     }
 }
@@ -442,6 +518,10 @@ mod tests {
         serde_json::from_value(json).unwrap()
     }
 
+    /// 2027-01-01T00:00:00Z, the moment these tests build their markets at.
+    const NOW: i64 = 1_798_761_600;
+    const DAY: i64 = 86_400;
+
     fn sample_pair() -> Pair {
         let market = market(serde_json::json!({
             "id": 42, "question": "Will it rain?", "title": "Rain", "status": "REGISTERED", "tradingStatus": "OPEN",
@@ -457,7 +537,7 @@ mod tests {
             "feeType": "weather_fees", "feeSchedule": {"rate": 0.01, "exponent": 1}, "liquidityNum": 99.5,
             "events": [{"slug": "weather"}]
         }));
-        Pair::build(&market, &twin).unwrap()
+        Pair::build(&market, &twin, NOW).unwrap()
     }
 
     #[test]
@@ -470,7 +550,7 @@ mod tests {
         assert!(pair.aligned_by_name && !pair.resolving);
         assert_eq!(pair.predict_url, "https://predict.fun/market/rain");
         assert_eq!(pair.poly_url, "https://polymarket.com/event/weather/rain");
-        assert_eq!(pair.reward_rate, Some(40.0));
+        assert_eq!(pair.reward.active(NOW).map(|span| span.rate), Some(40.0));
         assert_eq!(
             pair.poly_fee(),
             Fee::Polymarket {
@@ -492,7 +572,7 @@ mod tests {
             "conditionId": "0x1", "slug": "s", "outcomes": ["Over", "Under"], "clobTokenIds": ["over-token", "under-token"],
             "feeType": "sports_fees_v3", "gameStartTime": "2026-08-08 15:00:00+00"
         }));
-        let pair = Pair::build(&market, &twin).unwrap();
+        let pair = Pair::build(&market, &twin, NOW).unwrap();
         assert_eq!(pair.poly_token, "under-token");
         assert_eq!(
             pair.poly_outcomes,
@@ -522,15 +602,15 @@ mod tests {
         let two = twin(
             serde_json::json!({"conditionId": "0x1", "outcomes": ["Yes", "No"], "clobTokenIds": ["1", "2"]}),
         );
-        assert!(Pair::build(&market, &two).is_none());
+        assert!(Pair::build(&market, &two, NOW).is_none());
         let market = self::market(serde_json::json!({
             "id": 1, "outcomes": [{"name": "Yes", "indexSet": 1}, {"name": "No", "indexSet": 2}]
         }));
         let three = twin(
             serde_json::json!({"conditionId": "0x1", "outcomes": ["A", "B", "C"], "clobTokenIds": ["1", "2", "3"]}),
         );
-        assert!(Pair::build(&market, &three).is_none());
-        assert!(Pair::build(&market, &two).is_some());
+        assert!(Pair::build(&market, &three, NOW).is_none());
+        assert!(Pair::build(&market, &two, NOW).is_some());
     }
 
     #[test]
@@ -543,20 +623,21 @@ mod tests {
             "stats": {"totalLiquidityUsd": 2318.44, "volume24hUsd": 409.49},
             "rewards": {"current": {"hourlyRate": 3000}}
         }));
-        let solo = Solo::build(&round).unwrap();
+        let solo = Solo::build(&round, NOW).unwrap();
         assert_eq!((solo.id, solo.group, solo.round), (7, Group::Crypto, true));
         assert_eq!(solo.outcomes, ["Up".to_string(), "Down".to_string()]);
         assert_eq!(
             solo.url,
             "https://predict.fun/market/btc-updown-15m-1796268600"
         );
-        assert_eq!((solo.volume24h, solo.reward_rate), (409.49, Some(3000.0)));
+        assert_eq!(solo.volume24h, 409.49);
+        assert_eq!(solo.reward.active(NOW).map(|span| span.rate), Some(3000.0));
 
         let question = market(serde_json::json!({
             "id": 8, "title": "6-10", "question": "", "status": "PRICE_DISPUTED", "marketVariant": "TWEET_COUNT",
             "outcomes": [{"name": "Yes", "indexSet": 1}, {"name": "No", "indexSet": 2}]
         }));
-        let solo = Solo::build(&question).unwrap();
+        let solo = Solo::build(&question, NOW).unwrap();
         assert_eq!(
             (
                 solo.question.as_str(),
@@ -566,10 +647,87 @@ mod tests {
             ),
             ("6-10", Group::Other, false, true)
         );
-        assert_eq!(solo.reward_rate, None);
+        assert_eq!(solo.reward.active(NOW), None);
 
         let broken = market(serde_json::json!({"id": 9, "outcomes": []}));
-        assert!(Solo::build(&broken).is_none());
+        assert!(Solo::build(&broken, NOW).is_none());
+    }
+
+    #[test]
+    fn rewards_follow_the_schedule_between_catalog_builds() {
+        let market = market(serde_json::json!({
+            "id": 3, "spreadThreshold": 0.06, "shareThreshold": 100,
+            "rewards": {
+                "current": {"hourlyRate": 300, "startsAt": "2026-12-25T00:00:00.000Z", "endsAt": "2027-01-02T00:00:00.000Z"},
+                "schedule": [
+                    {"hourlyRate": 60, "startsAt": "2026-12-01T00:00:00.000Z", "endsAt": "2026-12-25T00:00:00.000Z"},
+                    {"hourlyRate": 300, "startsAt": "2026-12-25T00:00:00.000Z", "endsAt": "2027-01-02T00:00:00.000Z"},
+                    {"hourlyRate": 120, "startsAt": "2027-01-03T00:00:00.000Z", "endsAt": "2027-01-10T00:00:00.000Z"}
+                ]
+            }
+        }));
+        let reward = Reward::build(&market, NOW);
+        // The period that is over is dropped, and the running one is not kept twice.
+        assert_eq!(reward.spans.len(), 2);
+        let rate_at = |at| reward.active(at).map(|span| span.rate);
+        assert_eq!(rate_at(NOW), Some(300.0));
+        // It ends on time, nothing accrues until the next one, and that starts by itself.
+        assert_eq!(rate_at(NOW + DAY - 1), Some(300.0));
+        assert_eq!(rate_at(NOW + DAY), None);
+        assert_eq!(rate_at(NOW + 2 * DAY), Some(120.0));
+        assert_eq!(rate_at(NOW + 9 * DAY), None);
+        // What comes next is known ahead of time.
+        let next = reward.upcoming(NOW).unwrap();
+        assert_eq!((next.starts, next.rate), (NOW + 2 * DAY, 120.0));
+        assert_eq!(reward.upcoming(NOW + 2 * DAY), None);
+
+        // The market counts while its own best bid and ask are no further apart than this.
+        assert_eq!(
+            (reward.max_spread, reward.min_shares),
+            (Some(0.06), Some(100.0))
+        );
+        let top = |bid, ask| Top {
+            bid,
+            ask,
+            ..Top::default()
+        };
+        assert_eq!(reward.counts(&top(Some(0.40), Some(0.46))), Some(true));
+        assert_eq!(reward.counts(&top(Some(0.40), Some(0.47))), Some(false));
+        assert_eq!(reward.counts(&top(None, Some(0.47))), None);
+    }
+
+    #[test]
+    fn a_running_period_needs_a_rate_but_not_its_dates() {
+        let reward = |json| Reward::build(&market(json), NOW);
+        // Predict says a period is running: a date it left out does not unsay that.
+        let open_ended =
+            reward(serde_json::json!({"id": 4, "rewards": {"current": {"hourlyRate": 40}}}));
+        assert_eq!(
+            open_ended.active(NOW + DAY),
+            Some(RewardSpan {
+                starts: NOW,
+                ends: i64::MAX,
+                rate: 40.0
+            })
+        );
+        let unpaid =
+            reward(serde_json::json!({"id": 5, "rewards": {"current": {"hourlyRate": 0}}}));
+        assert_eq!(unpaid.active(NOW), None);
+        let over = reward(serde_json::json!({
+            "id": 6, "rewards": {"current": {"hourlyRate": 40, "endsAt": "2026-12-31T23:00:00.000Z"}}
+        }));
+        assert_eq!(over.active(NOW), None);
+        // A shape this code does not know costs the reward, never the market.
+        let odd =
+            reward(serde_json::json!({"id": 7, "rewards": "soon", "spreadThreshold": "0.03"}));
+        assert_eq!(
+            odd,
+            Reward {
+                spans: Vec::new(),
+                max_spread: Some(0.03),
+                min_shares: None
+            }
+        );
     }
 
     #[test]

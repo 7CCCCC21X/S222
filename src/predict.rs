@@ -13,7 +13,7 @@ use serde::de::DeserializeOwned;
 
 use crate::arb::{Book, Level, Top};
 use crate::config::Config;
-use crate::http::{ApiError, Lenient, RateGate, fetch_json, nullable};
+use crate::http::{ApiError, Lenient, RateGate, fetch_json, flexible_number, nullable, soft};
 
 pub const VENUE: &str = "Predict";
 /// Largest page `GET /v1/markets` serves.
@@ -68,7 +68,15 @@ pub struct Market {
     /// The recurring up/down series this market is a round of, such as `btc-updown-5m`.
     pub series_slug: Option<String>,
     pub stats: Option<Stats>,
+    #[serde(default, deserialize_with = "soft")]
     pub rewards: Option<Rewards>,
+    /// How far apart, in USD, the best bid and ask may be before the market stops
+    /// counting towards rewards.
+    #[serde(default, deserialize_with = "flexible_number")]
+    pub spread_threshold: Option<f64>,
+    /// How many shares an order needs before it counts towards rewards.
+    #[serde(default, deserialize_with = "flexible_number")]
+    pub share_threshold: Option<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -94,14 +102,33 @@ pub struct Stats {
 pub struct Rewards {
     /// The reward period running now, if any.
     pub current: Option<RewardPeriod>,
+    /// Every past and future reward period.
+    #[serde(default, deserialize_with = "nullable")]
+    pub schedule: Vec<RewardPeriod>,
 }
 
+/// A span during which a market's resting orders earn Predict Points.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RewardPeriod {
     /// Reward points per hour shared by qualifying resting orders.
     #[serde(default, deserialize_with = "nullable")]
     pub hourly_rate: f64,
+    /// Start and end of the period, in unix seconds.
+    #[serde(default, deserialize_with = "timestamp")]
+    pub starts_at: Option<i64>,
+    #[serde(default, deserialize_with = "timestamp")]
+    pub ends_at: Option<i64>,
+}
+
+/// Decodes a timestamp such as `2027-01-01T05:00:00.000Z` into unix seconds.
+/// Anything else is `None`.
+fn timestamp<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<i64>, D::Error> {
+    let value = <serde_json::Value as Deserialize>::deserialize(deserializer)?;
+    Ok(value
+        .as_str()
+        .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+        .map(|time| time.timestamp()))
 }
 
 impl Market {
@@ -473,7 +500,9 @@ mod tests {
            "status":"REGISTERED","isNegRisk":true,"isYieldBearing":true,"feeRateBps":200,"decimalPrecision":3,
            "outcomes":[{"name":"No","indexSet":2,"onChainId":"2"},{"name":"Yes","indexSet":1,"onChainId":"1"}],
            "polymarketConditionIds":["0xabc"],"categorySlug":"how-many-fed-rate-cuts-in-2026","marketVariant":"DEFAULT",
-           "rewards":{"current":{"hourlyRate":40,"startsAt":"a","endsAt":"b"},"schedule":[]},
+           "spreadThreshold":0.06,"shareThreshold":100,
+           "rewards":{"current":{"hourlyRate":40,"startsAt":"2026-07-21T14:15:00.000Z","endsAt":"soon"},
+                      "schedule":[{"hourlyRate":10,"startsAt":"2026-07-01T00:00:00.000Z","endsAt":"2026-07-21T14:15:00.000Z"}]},
            "stats":{"totalLiquidityUsd":1500.5,"liquidity3cAskUsd":1,"volumeTotalUsd":9,"volume24hUsd":3.25}},
           {"id":7,"question":null,"outcomes":null,"polymarketConditionIds":null,"stats":null,"rewards":{"current":null}},
           {"id":"not a number"}
@@ -494,21 +523,27 @@ mod tests {
         );
         assert_eq!(m.polymarket_condition_ids, vec!["0xabc"]);
         assert_eq!(m.stats.unwrap().volume24h_usd, 3.25);
+        let rewards = m.rewards.as_ref().unwrap();
+        let current = rewards.current.as_ref().unwrap();
+        // A date that does not read is left out; it does not cost the period.
         assert_eq!(
-            m.rewards
-                .as_ref()
-                .unwrap()
-                .current
-                .as_ref()
-                .unwrap()
-                .hourly_rate,
-            40.0
+            (current.hourly_rate, current.starts_at, current.ends_at),
+            (40.0, Some(1_784_643_300), None)
+        );
+        assert_eq!(rewards.schedule[0].ends_at, Some(1_784_643_300));
+        assert_eq!(
+            (m.spread_threshold, m.share_threshold),
+            (Some(0.06), Some(100.0))
         );
 
         let sparse = &markets[1];
         assert!(sparse.question.is_empty() && sparse.polymarket_condition_ids.is_empty());
         assert_eq!(sparse.outcome_names(), None);
         assert!(sparse.rewards.as_ref().unwrap().current.is_none());
+        assert_eq!(
+            (sparse.spread_threshold, sparse.share_threshold),
+            (None, None)
+        );
     }
 
     #[test]

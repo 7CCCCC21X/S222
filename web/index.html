@@ -109,12 +109,18 @@
         <label class="field" data-modes="maker gap" title="Polymarket 流动性下限">
           Polymarket 流动性 ≥ $<input id="f-min-liquidity" type="number" min="0" step="1000" inputmode="decimal" placeholder="不限" />
         </label>
+        <label class="field" title="Predict 积分（PP）每小时发放量的下限。只算奖励期正在进行的市场，积分由符合条件的挂单分享">
+          积分 ≥<input id="f-min-reward" type="number" min="0" step="10" inputmode="decimal" placeholder="不限" />PP/时
+        </label>
         <div class="toggles">
           <label class="check" data-modes="taker maker gap" title="只保留盘口价扣费后仍有正价差的市场">
             <input id="f-crossed" type="checkbox" />只看可套利
           </label>
           <label class="check" title="只保留同时有买价和卖价的市场">
             <input id="f-two-sided" type="checkbox" /><span id="f-two-sided-label">两边都有买卖报价</span>
+          </label>
+          <label class="check" title="只保留 Predict 奖励期正在进行的市场：在这些市场挂单可以赚 Predict 积分（PP）">
+            <input id="f-rewarded" type="checkbox" />只看积分已激活
           </label>
           <label class="check" title="结果已被提议、正在结算流程中的市场默认隐藏">
             <input id="f-resolving" type="checkbox" />包含结算中的市场
@@ -186,6 +192,9 @@
           </p>
           <p>
             <b>Predict 独立市场：</b>Predict 上开放、但没有标注 Polymarket 对应市场的问题，没有可比的另一边，只列出它自己的盘口、成交额和挂单积分。其中 5 分钟 / 15 分钟一期的涨跌轮次数量很多，默认不显示。
+          </p>
+          <p>
+            <b>Predict 积分：</b>「积分已激活」指 Predict 给这个市场开的奖励期正在进行，每小时发放固定数量的积分（PP），由符合条件的挂单分享。计分有两个门槛：买一卖一相差不能超过价差上限（多数市场是 6¢），单笔挂单不少于最低份数（多数是 100 份）；价差超过上限时这个市场暂停计分，列表里会标出来。每个视图都有「积分 PP/时」一列，点表头可以按它排序；已经排好的下一期（比如比赛盘开赛后升高的那一期）会写在下面一行。奖励期的起止和门槛都读自 Predict 的接口，随目录每 15 分钟更新一次，比赛改期时可能晚这么久才跟上。
           </p>
           <p>
             <b>中文标题：</b>用的是 Predict 官方提供的翻译，后台按接口限额逐个事件抓取，正在看的行优先，其余陆续补齐；还没抓到的、以及 Predict 没有翻译的（少数，多为电竞对局）显示英文原文。Polymarket 没有翻译，两边是同一个问题，所以共用一份。搜索时中英文都能匹配；显示中文时，鼠标悬停在标题上或点开详情可以看到英文原文。

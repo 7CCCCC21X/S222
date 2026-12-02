@@ -2,9 +2,9 @@
 // A pair shows both venues and the arbitrage between them; a Predict-only market
 // shows its single book.
 
-import { $, h, cents, signedCents, usd, usdWhole, usdCompact, pct, count, daysLeft, dateTime, clock, monthDay, niceTicks, timeTicks } from "./util.js";
+import { $, h, cents, signedCents, usd, usdWhole, usdCompact, pct, count, daysLeft, dateTime, dateTimeYear, clock, monthDay, niceTicks, timeTicks } from "./util.js";
 import { SeriesChart, timeReadout } from "./charts.js";
-import { GROUPS, VENUES, venueKey, titleOf, otherTitleOf, outcomesOf, tagsOf } from "./labels.js";
+import { GROUPS, VENUES, venueKey, titleOf, otherTitleOf, outcomesOf, tagsOf, rewardTerms, rewardState, rewardNext } from "./labels.js";
 
 const RANGES = { "1d": "1 天", "1w": "1 周", "1m": "1 月" };
 /** Price levels shown on each side of a book. */
@@ -96,6 +96,20 @@ const card = (title, sub, ...body) =>
   h("section", { class: "card" }, h("div", { class: "card-head" }, h("h2", null, title), sub ? h("p", { class: "sub" }, sub) : null), h("div", { class: "card-body" }, body));
 
 const fact = (key, value) => h("div", null, h("span", { class: "k" }, key), h("span", { class: "v" }, value));
+
+/** The Predict Points a market pays resting orders, and what earning them takes. */
+function rewardFacts(market, label) {
+  const { reward, reward_next: next } = market;
+  const upcoming = next ? [fact("下一期积分", rewardNext(next))] : [];
+  if (!reward) return [fact(label, "未激活（当前没有奖励期）"), ...upcoming];
+  const terms = rewardTerms(reward);
+  return [
+    fact(label, `已激活 · ${count(reward.rate)} PP / 小时`),
+    fact("本期积分截止", reward.ends == null ? "未注明" : dateTimeYear(reward.ends)),
+    ...upcoming,
+    fact("计分条件", `${terms ? `${terms}；` : ""}${rewardState(reward)}`),
+  ];
+}
 
 function renderHeader(market, venues) {
   $("#drawer-title").textContent = titleOf(market);
@@ -277,7 +291,7 @@ function renderPair() {
     fact("对齐依据", info.aligned_by_name ? "结果名称一致" : "名称写法不同，按顺序"),
     fact("Predict 24h 成交 / 流动性", `${usdWhole(pair.predict.volume24h)} / ${usdWhole(pair.predict.liquidity)}`),
     fact("Polymarket 24h 成交 / 流动性", `${usdWhole(pair.poly.volume24h)} / ${usdWhole(pair.poly.liquidity)}`),
-    fact("Predict 挂单积分", pair.reward ? `${count(pair.reward)} / 小时` : "当前无奖励"),
+    ...rewardFacts(pair, "Predict 积分"),
     fact("Predict 抵押生息", info.yield_bearing ? "是" : "否"),
     fact("挂买保本价 / 挂卖保本价", `${cents(pair.hedge.bid_max)} / ${cents(pair.hedge.ask_min)}`),
     fact("Predict 市场 ID", String(pair.id)),
@@ -425,7 +439,7 @@ function renderSolo() {
     fact("买卖价差", cents(market.width)),
     fact("吃单费", `${info.fee_bps / 100}% × min(p, 1 − p)`),
     fact("24h 成交 / 流动性", `${usdWhole(market.predict.volume24h)} / ${usdWhole(market.predict.liquidity)}`),
-    fact("挂单积分", market.reward ? `${count(market.reward)} / 小时` : "当前无奖励"),
+    ...rewardFacts(market, "积分"),
     fact("价格精度", `${info.precision} 位小数`),
     fact("Predict 市场 ID", String(market.id)),
   );

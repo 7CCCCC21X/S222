@@ -2,7 +2,7 @@
 
 import { $, h, cents, signedCents, usd, usdWhole, usdCompact, pct, count, daysLeft, ago, debounce } from "./util.js";
 import { GapChart } from "./charts.js";
-import { GROUPS, VENUES, venueKey, language, setLanguage, isTranslated, titleOf, otherTitleOf, outcomesOf, tagsOf } from "./labels.js";
+import { GROUPS, VENUES, venueKey, language, setLanguage, isTranslated, titleOf, otherTitleOf, outcomesOf, tagsOf, rewardTerms, rewardNote, rewardNext } from "./labels.js";
 import { setupDrawer, openDrawer, openMarket, refreshDrawer } from "./detail.js";
 
 const PAGE = 100;
@@ -29,8 +29,12 @@ const DEFAULTS = {
   soloWidth: "",
   minVolume: "",
   minLiquidity: "",
+  // Least Predict Points an hour of the reward period running on the market.
+  minReward: "",
   crossed: false,
   twoSided: false,
+  // Only markets with a reward period running.
+  rewarded: false,
   resolving: false,
   rounds: false,
 };
@@ -49,8 +53,9 @@ const INPUTS = {
   soloWidth: "#f-solo-width",
   minVolume: "#f-min-volume",
   minLiquidity: "#f-min-liquidity",
+  minReward: "#f-min-reward",
 };
-const CHECKS = { crossed: "#f-crossed", twoSided: "#f-two-sided", resolving: "#f-resolving", rounds: "#f-rounds" };
+const CHECKS = { crossed: "#f-crossed", twoSided: "#f-two-sided", rewarded: "#f-rewarded", resolving: "#f-resolving", rounds: "#f-rounds" };
 
 // ── table definitions ──────────────────────────────────────────────────────
 
@@ -84,6 +89,21 @@ function hedgeCell(row, side) {
   return [`${side === "buy" ? "≤" : "≥"} ${cents(bound)}`, h("span", { class: "cell-sub" }, `${label} ${cents(best)}`)];
 }
 
+/** Predict Points an hour, with what earning them takes, or why nothing is earned right now. */
+function rewardCell(row) {
+  const { reward, reward_next: next } = row;
+  if (!reward && !next) return none();
+  const lines = [];
+  if (reward?.counting === false) {
+    lines.push(h("span", { class: "cell-sub warn" }, `⚠ 现价差 ${cents(row.predict.ask - row.predict.bid)}，超过 ${cents(reward.max_spread)}`));
+  } else if (reward && rewardTerms(reward)) {
+    lines.push(h("span", { class: "cell-sub" }, rewardTerms(reward)));
+  }
+  // A period waiting to start: for a fixture, the higher rate that begins at kick-off.
+  if (next) lines.push(h("span", { class: "cell-sub" }, rewardNext(next)));
+  return h("span", { title: rewardNote(reward, next) }, reward ? count(reward.rate) : text("—", "muted"), lines);
+}
+
 function makerCell(row) {
   const { buy_edge: buy, sell_edge: sell } = row.hedge;
   if (row.maker == null) return none();
@@ -112,7 +132,7 @@ const COLUMNS = {
   predictVolume: { label: "Predict 24h", sub: "成交额", sort: "predict_volume", cell: (r) => usdWhole(r.predict.volume24h) },
   predictLiquidity: { label: "Predict", sub: "流动性", sort: "predict_liquidity", cell: (r) => usdWhole(r.predict.liquidity) },
   polyLiquidity: { label: "Polymarket", sub: "流动性", sort: "poly_liquidity", cell: (r) => usdWhole(r.poly.liquidity) },
-  reward: { label: "积分 / 时", sub: "Predict 挂单奖励", sort: "reward", cell: (r) => (r.reward ? count(r.reward) : none()) },
+  reward: { label: "积分 PP/时", sub: "Predict 挂单奖励 · 计分条件", sort: "reward", cell: rewardCell },
   predictMid: { label: "Predict", sub: "中间价", venue: "predict", cell: (r) => cents(r.predict.mid) },
   polyMid: { label: "Polymarket", sub: "中间价", venue: "poly", cell: (r) => cents(r.poly.mid) },
   gap: { label: "中间价差", sub: "Predict − Polymarket", sort: "gap", cell: (r) => text(signedCents(r.gap), r.gap == null ? "muted" : "") },
@@ -123,7 +143,7 @@ const MODES = {
   taker: {
     sort: "profit",
     note: "两边同时吃单：在一边买 Yes、另一边买 No，成本合计低于 $1 的部分即锁定利润。默认按可锁定利润排序。",
-    columns: ["predictQuotes", "polyQuotes", "plan", "net", "cost", "profit", "roi", "apy", "days"],
+    columns: ["predictQuotes", "polyQuotes", "plan", "net", "cost", "profit", "roi", "apy", "reward", "days"],
   },
   maker: {
     sort: "predict_volume",
@@ -133,7 +153,7 @@ const MODES = {
   gap: {
     sort: "gap",
     note: "两边中间价的差距，只看两边买卖报价都够紧的市场。有差距不等于能套利，是否可成交看净价差。",
-    columns: ["predictMid", "polyMid", "gap", "net", "predictVolume", "polyLiquidity", "days"],
+    columns: ["predictMid", "polyMid", "gap", "net", "predictVolume", "polyLiquidity", "reward", "days"],
   },
   solo: {
     sort: "predict_volume",
@@ -204,6 +224,8 @@ function listRequest() {
   if (filters.groups) params.set("groups", filters.groups);
   if (filters.twoSided) params.set("two_sided", "1");
   if (filters.resolving) params.set("resolving", "1");
+  if (filters.rewarded) params.set("rewarded", "1");
+  number("minReward", "min_reward");
 
   if (isSolo()) {
     number("minVolume", "min_predict_volume");
@@ -383,7 +405,7 @@ function renderTiles() {
       tile("有买卖报价", figure(summary?.two_sided), "买一和卖一都有挂单"),
       tile("24h 成交额合计", figure(summary?.volume24h, usdCompact), "符合筛选的市场相加"),
       tile("流动性合计", figure(summary?.liquidity, usdCompact), "盘口挂单总额"),
-      tile("有挂单积分", figure(summary?.rewarded), "当前处于奖励期的市场"),
+      tile("积分已激活", figure(summary?.rewarded), summary ? `合计 ${count(summary.reward_rate)} PP/时` : "奖励期正在进行的市场"),
     );
     return;
   }
@@ -394,12 +416,36 @@ function renderTiles() {
     tile("可锁定利润合计", figure(summary?.profit, usdCompact), "把这些机会按盘口深度全部吃完"),
     tile("需占用本金", figure(summary?.capital, usdCompact), yieldOnCapital == null ? "锁到各市场结算" : `整体收益率 ${pct(yieldOnCapital)}，锁到结算`),
     tile("最高年化", summary?.best_apy != null ? pct(summary.best_apy) : "—", "上述机会中，按到期日折算"),
-    tile(
-      "符合筛选的市场",
-      figure(summary?.matching),
-      catalog ? `双边报价 ${count(summary?.two_sided)} · 全部配对 ${count(catalog.pairs)}` : "两边都在交易的同一问题",
-    ),
+    // Someone filtering by points is counting points markets, and what they pay together.
+    wantsPoints()
+      ? tile("积分已激活的市场", figure(summary?.rewarded), summary ? `合计 ${count(summary.reward_rate)} PP/时` : "奖励期正在进行的市场")
+      : tile(
+          "符合筛选的市场",
+          figure(summary?.matching),
+          catalog ? `双边报价 ${count(summary?.two_sided)} · 全部配对 ${count(catalog.pairs)}` : "两边都在交易的同一问题",
+        ),
   );
+}
+
+/** Whether the filters ask for Predict Points: only rewarded markets, or a least rate. */
+const wantsPoints = () => filters.rewarded || Number.parseFloat(filters.minReward) > 0;
+
+/**
+ * What the view leaves out although it passes every other filter, and how to
+ * bring it back: single fixtures among the pairs, up/down rounds among the rest.
+ */
+function hiddenNote(summary) {
+  const reveal = (change) => () => {
+    Object.assign(filters, change);
+    onFiltersChanged();
+  };
+  if (isSolo()) {
+    if (!(summary.hidden_rounds > 0)) return null;
+    return { text: `另有 ${count(summary.hidden_rounds)} 个涨跌轮次没有显示`, reveal: reveal({ rounds: true }) };
+  }
+  if (!(summary.hidden_matches > 0)) return null;
+  const what = filters.matches === "pregame" ? "进行中的比赛盘" : "比赛盘";
+  return { text: `另有 ${count(summary.hidden_matches)} 个${what}被隐藏`, reveal: reveal({ matches: "all" }) };
 }
 
 function renderBoard() {
@@ -453,7 +499,8 @@ function headerCell(key) {
 function marketCell(row) {
   // The wording not shown is one hover away, for checking against the venue's own page.
   const title = h("div", { class: "title", lang: isTranslated(row) ? "zh" : "en", title: otherTitleOf(row) ?? row.title }, titleOf(row));
-  return h("td", { class: "market" }, title, h("div", { class: "tags" }, tagsOf(row)));
+  // Points have a column of their own here, so the tags leave them out.
+  return h("td", { class: "market" }, title, h("div", { class: "tags" }, tagsOf(row, { points: false })));
 }
 
 function renderTable() {
@@ -481,10 +528,17 @@ function renderTable() {
   const empty = h("tr", { class: "empty-row" }, h("td", { colspan: mode.columns.length + 1 }, message));
   $("#pairs tbody").replaceChildren(...(body.length ? body : [empty]));
 
-  const total = dataMode === filters.mode ? data.total : 0;
+  const current = dataMode === filters.mode;
+  const total = current ? data.total : 0;
+  const summary = current ? data.summary : null;
+  const notes = [`共 ${count(total)} 个市场符合筛选，显示前 ${count(rows.length)} 个`];
+  if (summary?.rewarded > 0 && !wantsPoints()) notes.push(`其中 ${count(summary.rewarded)} 个积分已激活，合计 ${count(summary.reward_rate)} PP/时`);
   // Titles the server is about to fetch; those Predict has no translation for stay in English.
-  const pending = language() === "zh" && rows.length > 0 && data.titles_pending > 0;
-  $("#table-count").textContent = `共 ${count(total)} 个市场符合筛选，显示前 ${count(rows.length)} 个${pending ? " · 部分中文标题还在抓取，稍后自动补上" : ""}`;
+  if (language() === "zh" && rows.length > 0 && data.titles_pending > 0) notes.push("部分中文标题还在抓取，稍后自动补上");
+  const hidden = summary ? hiddenNote(summary) : null;
+  const footer = [notes.join(" · ")];
+  if (hidden) footer.push(` · ${hidden.text} `, h("button", { type: "button", class: "link-btn", onclick: hidden.reveal }, "显示"));
+  $("#table-count").replaceChildren(...footer);
   $("#more").hidden = rows.length >= total || limit >= MAX_ROWS;
 }
 

@@ -41,8 +41,8 @@ Polymarket `POST /prices`（一次 250 个 token）。1.2 万对市场一轮约 
 
 ## 页面上有什么
 
-- **四种视图**：吃单套利（按可锁定利润 / 年化排序）、挂单对冲（保本价、挂单空间、Predict 积分奖励）、中间价差，以及 **Predict 独立**（只在 Predict 上有、Polymarket 没有对应的市场）。
-- **筛选**：搜索、分类、比赛盘、到期范围、利润 / 年化 / 成交额等下限。筛选条件保存在网址里，可以直接收藏或分享。
+- **四种视图**：吃单套利（按可锁定利润 / 年化排序）、挂单对冲（保本价、挂单空间）、中间价差，以及 **Predict 独立**（只在 Predict 上有、Polymarket 没有对应的市场）。每个视图都有可排序的「积分 PP/时」一列。
+- **筛选**：搜索、分类、比赛盘、到期范围、只看积分已激活、每小时积分下限、利润 / 年化 / 成交额等下限。筛选条件保存在网址里，可以直接收藏或分享。
 - **概览卡片**：符合当前筛选的市场数、可锁定的机会数、利润合计、需占用本金、最高年化。卡片、图和列表说的是同一批市场。
 - **价差分布图**：每个点是一个市场，横轴 Polymarket 价格、纵轴 Predict 比它贵多少；扣费后仍可套利的点高亮，悬停看数值，点击看详情。
 - **市场详情**：两个方向的逐项拆解、逐档成交曲线（两条线之间的面积就是利润）、两边实时盘口、两边历史价格、这个机会持续了多久，以及直达两个平台的链接。
@@ -66,6 +66,26 @@ Polymarket `POST /prices`（一次 250 个 token）。1.2 万对市场一轮约 
 Predict 上开放、但没有标注 Polymarket 对应市场的问题（写这段时约 1,900 个）。没有可比的另一边，所以这个视图只列它自己的买卖报价、
 买卖价差、24 小时成交额、流动性和挂单积分，点开能看盘口和历史价格。其中绝大多数是 5 分钟 / 15 分钟 / 一天一期的加密货币涨跌轮次，
 默认不显示（勾「包含涨跌轮次」可以看），剩下约 150 个是真正的独立题目。
+
+### Predict 积分（PP）
+
+Predict 给一部分市场开了奖励期：期内每小时发放固定数量的积分（Predict Points，PP），由符合条件的挂单分享。
+「积分已激活」就是指奖励期正在进行。写这段时配对市场里约 2,500 个、独立市场里约 140 个处于奖励期，
+多数是每小时 5–100 PP，少数到几千；其中约一半是比赛盘，默认被「比赛盘：全部隐藏」挡住，列表底部会写明隐藏了多少个，点「显示」即可放出来。
+
+| 筛选 | 作用 |
+| --- | --- |
+| 只看积分已激活 | 只留奖励期正在进行的市场 |
+| 积分 ≥ N PP/时 | 只留当前奖励期每小时发放不少于 N 的市场 |
+
+「积分 PP/时」一列下面写的是计分条件，两项都读自 Predict 的市场接口：
+
+- **价差上限**（`spreadThreshold`，多数市场 6¢）：买一和卖一相差超过它时，这个市场暂停计分。此时列表里会标「⚠ 现价差 …，超过 …」。
+- **最低份数**（`shareThreshold`，多数市场 100 份）：单笔挂单少于它不计分。
+
+如果已经排好了下一期，会在下面再写一行，例如「12-02 15:15 起 500 PP/时」：比赛盘在开赛时通常会切到高得多的一期。
+点开市场可以看到本期截止时间。奖励期和门槛随市场目录每 15 分钟更新一次（`CATALOG_REFRESH_SECS`），比赛改期时这里可能晚这么久才跟上。
+积分怎么在挂单之间分配由 Predict 决定，这里只展示它公布的发放量和门槛，不估算你能分到多少。
 
 ### 中文标题
 
@@ -128,16 +148,21 @@ docker run --rm -p 8080:8080 -e PREDICT_API_KEY=你的Key spread-radar
 | 接口 | 说明 |
 | --- | --- |
 | `GET /api/status` | 扫描状态、目录规模、全局汇总、已翻译的市场数 |
-| `GET /api/pairs` | 配对市场列表，返回符合条件的行和它们的汇总。参数：`sort`（`profit` `net` `roi` `apy` `cost` `gap` `maker` `days` `predict_volume` `poly_liquidity` `reward`）、`order`、`limit`、`offset`、`q`、`groups`、`matches`（`all` `pregame` `none`，默认 `all`）、`min_days`、`max_days`、`min_profit`、`min_net`、`min_apy`、`min_maker`、`max_width`、`min_predict_volume`、`min_poly_liquidity`、`crossed`、`two_sided`、`resolving`、`points`、`lang` |
+| `GET /api/pairs` | 配对市场列表，返回符合条件的行和它们的汇总。参数：`sort`（`profit` `net` `roi` `apy` `cost` `gap` `maker` `days` `predict_volume` `poly_liquidity` `reward`）、`order`、`limit`、`offset`、`q`、`groups`、`matches`（`all` `pregame` `none`，默认 `all`）、`min_days`、`max_days`、`min_profit`、`min_net`、`min_apy`、`min_maker`、`max_width`、`min_predict_volume`、`min_poly_liquidity`、`rewarded`、`min_reward`、`crossed`、`two_sided`、`resolving`、`points`、`lang` |
 | `GET /api/pairs/{id}` | 单个市场：两边实时盘口、两个方向的逐档成交结果（`id` 为 Predict 市场 ID） |
 | `GET /api/pairs/{id}/series?range=1d\|1w\|1m` | 两边各自的历史价格 |
-| `GET /api/solo` | Predict 独立市场列表。参数：`sort`（`predict_volume` `predict_liquidity` `reward` `width` `mid`）、`order`、`limit`、`offset`、`q`、`groups`、`min_predict_volume`、`max_width`、`two_sided`、`rounds`、`resolving`、`lang` |
+| `GET /api/solo` | Predict 独立市场列表。参数：`sort`（`predict_volume` `predict_liquidity` `reward` `width` `mid`）、`order`、`limit`、`offset`、`q`、`groups`、`min_predict_volume`、`max_width`、`rewarded`、`min_reward`、`two_sided`、`rounds`、`resolving`、`lang` |
 | `GET /api/solo/{id}` | 单个独立市场的实时盘口 |
 | `GET /api/solo/{id}/series?range=1d\|1w\|1m` | 它的历史价格 |
 | `GET /api/titles?lang=zh` | 全部配对市场的标题（图表悬停用） |
 | `GET /healthz` | 存活检查 |
 
-价格都是 0–1 之间的小数（0.62 即 62¢），金额单位为美元。每行同时带英文原文 `title` 和中文 `title_zh`（还没翻译时为 `null`）；
+价格都是 0–1 之间的小数（0.62 即 62¢），金额单位为美元。每行的 `reward` 是正在进行的奖励期
+（`rate` 每小时积分、`ends` 截止时间、`max_spread` 价差上限、`min_shares` 最低份数、`counting` 现在的价差是否在上限内），没有奖励期时为 `null`；
+`reward_next` 是已排好的下一期。`rewarded=1` 只留有奖励期的市场，`min_reward=100` 只留每小时不少于 100 PP 的。
+汇总里的 `rewarded`、`reward_rate` 是符合条件的积分市场数和它们的每小时积分合计，`hidden_matches` / `hidden_rounds` 是只因为比赛盘 / 涨跌轮次的设置而没有列出的数量。
+
+每行同时带英文原文 `title` 和中文 `title_zh`（还没翻译时为 `null`）；
 `lang=zh` 只是告诉服务端优先去抓这些行的翻译。接口本身不带默认筛选，页面上「隐藏比赛盘」的默认值是页面自己加的 `matches=none`。
 
 ## 代码结构

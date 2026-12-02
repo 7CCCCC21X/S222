@@ -854,6 +854,11 @@ table.pairs {
   font-size: 11.5px;
 }
 
+/* A sub-line that says something is off: full ink, and a glyph in its text. */
+.cell-sub.warn {
+  color: var(--ink);
+}
+
 .leg {
   display: flex;
   align-items: center;

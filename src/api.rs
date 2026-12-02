@@ -17,7 +17,7 @@ use tokio::sync::Semaphore;
 use tower_http::compression::CompressionLayer;
 
 use crate::arb::{self, Book, Direction, Fee, Legs, Level, Top};
-use crate::model::{Depth, Group, MIN_COUNTED_PROFIT, Pair, PairState, Solo};
+use crate::model::{Depth, Group, MIN_COUNTED_PROFIT, Pair, PairState, Reward, RewardSpan, Solo};
 use crate::scanner::App;
 use crate::translate::Translated;
 
@@ -376,6 +376,10 @@ struct PairsQuery {
     /// Which single-fixture markets to keep: `all` (the default), `pregame` for
     /// those not yet kicked off, or `none`.
     matches: Option<String>,
+    /// Keep only markets with a Predict reward period running now.
+    rewarded: Option<String>,
+    /// Least Predict Points per hour of the running reward period.
+    min_reward: Option<String>,
     /// Also return one point per matching pair for the gap chart.
     points: Option<String>,
     /// `zh` when the reader wants Chinese titles: untranslated rows are then fetched first.
@@ -487,6 +491,10 @@ struct Row<'a> {
     net: Option<f64>,
     roi: Option<f64>,
     apy: Option<f64>,
+    /// The Predict reward period running now.
+    reward: Option<RewardSpan>,
+    /// The next one to start.
+    reward_next: Option<RewardSpan>,
 }
 
 impl<'a> Row<'a> {
@@ -505,6 +513,8 @@ impl<'a> Row<'a> {
             net: state.edge.map(|e| e.net),
             roi,
             apy: roi.zip(days).map(|(roi, days)| arb::annualized(roi, days)),
+            reward: pair.reward.active(now_secs),
+            reward_next: pair.reward.upcoming(now_secs),
         }
     }
 
@@ -526,7 +536,7 @@ impl<'a> Row<'a> {
             "predict_liquidity" => Some(self.pair.predict_liquidity),
             "poly_volume" => Some(self.pair.poly_volume24h),
             "poly_liquidity" => Some(self.pair.poly_liquidity),
-            "reward" => self.pair.reward_rate,
+            "reward" => self.reward.map(|span| span.rate),
             _ => None,
         }
     }
@@ -548,7 +558,8 @@ impl<'a> Row<'a> {
             "predict": venue_json(&state.predict, &pair.predict_url, pair.predict_volume24h, pair.predict_liquidity),
             "poly": venue_json(&state.poly, &pair.poly_url, pair.poly_volume24h, pair.poly_liquidity),
             "outcomes": { "predict": pair.predict_outcomes, "poly": pair.poly_outcomes },
-            "reward": pair.reward_rate,
+            "reward": reward_json(&pair.reward, self.reward, &state.predict),
+            "reward_next": self.reward_next.map(span_json),
             "gap": round_opt(self.gap, 5),
             "edge": state.edge.map(|e| json!({
                 "dir": e.dir,
@@ -567,6 +578,30 @@ impl<'a> Row<'a> {
             "maker": round_opt(self.maker, 5),
         })
     }
+}
+
+/// The reward period running on a market and what earning from it takes; `null`
+/// when none runs. `counting` tells whether the book is tight enough right now.
+fn reward_json(reward: &Reward, running: Option<RewardSpan>, top: &Top) -> Value {
+    let Some(span) = running else {
+        return Value::Null;
+    };
+    json!({
+        "rate": span.rate,
+        "ends": Some(span.ends).filter(|ends| *ends != i64::MAX),
+        "max_spread": reward.max_spread,
+        "min_shares": reward.min_shares,
+        "counting": reward.counts(top),
+    })
+}
+
+/// A reward period that has yet to start.
+fn span_json(span: RewardSpan) -> Value {
+    json!({
+        "rate": span.rate,
+        "starts": span.starts,
+        "ends": Some(span.ends).filter(|ends| *ends != i64::MAX),
+    })
 }
 
 /// `ask - bid` of a two-sided book.
@@ -627,6 +662,7 @@ async fn pairs(State(ctx): State<Ctx>, Query(query): Query<PairsQuery>) -> Json<
     let (two_sided, crossed) = (flag(&query.two_sided, false), flag(&query.crossed, false));
     let show_resolving = flag(&query.resolving, false);
     let fixtures = Fixtures::parse(&query.matches);
+    let (rewarded, min_reward) = (flag(&query.rewarded, false), number(&query.min_reward));
     // A missing figure fails any bound set on it.
     let at_least = |value: Option<f64>, min: Option<f64>| {
         min.is_none_or(|min| value.is_some_and(|v| v >= min))
@@ -636,6 +672,8 @@ async fn pairs(State(ctx): State<Ctx>, Query(query): Query<PairsQuery>) -> Json<
     };
 
     let translations = ctx.app.translations();
+    // Single fixtures that pass every other filter: what the fixture choice alone hides.
+    let mut hidden_matches = 0;
     let mut rows: Vec<Row> = snapshot
         .catalog
         .pairs
@@ -643,7 +681,6 @@ async fn pairs(State(ctx): State<Ctx>, Query(query): Query<PairsQuery>) -> Json<
         .zip(&snapshot.states)
         .filter(|(pair, state)| {
             (show_resolving || !pair.resolving)
-                && fixtures.keeps(pair, now_secs)
                 && (!two_sided || state.two_sided())
                 && groups.as_ref().is_none_or(|g| g.contains(&pair.group))
                 && min_volume.is_none_or(|min| pair.predict_volume24h >= min)
@@ -665,6 +702,13 @@ async fn pairs(State(ctx): State<Ctx>, Query(query): Query<PairsQuery>) -> Json<
                 && at_least(row.days, min_days)
                 && at_most(row.days, max_days)
                 && at_most(row.width, max_width)
+                && (!rewarded || row.reward.is_some())
+                && at_least(row.reward.map(|span| span.rate), min_reward)
+        })
+        .filter(|row| {
+            let kept = fixtures.keeps(row.pair, now_secs);
+            hidden_matches += usize::from(!kept);
+            kept
         })
         .collect();
 
@@ -694,6 +738,9 @@ async fn pairs(State(ctx): State<Ctx>, Query(query): Query<PairsQuery>) -> Json<
         "capital": round(counted.iter().filter_map(|r| r.state.depth.map(|d| d.fill.cost)).sum(), 2),
         "best_net": round_opt(rows.iter().filter_map(|r| r.net).max_by(f64::total_cmp), 5),
         "best_apy": round_opt(counted.iter().filter_map(|r| r.apy).max_by(f64::total_cmp), 5),
+        "rewarded": rows.iter().filter(|r| r.reward.is_some()).count(),
+        "reward_rate": round(rows.iter().filter_map(|r| r.reward).map(|span| span.rate).sum(), 0),
+        "hidden_matches": hidden_matches,
     });
 
     // One point per tightly quoted pair for the gap chart: [id, Polymarket mid, gap, net edge].
@@ -769,10 +816,14 @@ struct SoloQuery {
     /// Keep the rounds of up/down series (hidden by default: thousands, each alive for minutes).
     rounds: Option<String>,
     resolving: Option<String>,
+    /// Keep only markets with a reward period running now.
+    rewarded: Option<String>,
+    /// Least Predict Points per hour of the running reward period.
+    min_reward: Option<String>,
     lang: Option<String>,
 }
 
-fn solo_json(solo: &Solo, top: &Top, translated: Option<&Translated>) -> Value {
+fn solo_json(solo: &Solo, top: &Top, now_secs: i64, translated: Option<&Translated>) -> Value {
     json!({
         "id": solo.id,
         "title": solo.question,
@@ -785,7 +836,8 @@ fn solo_json(solo: &Solo, top: &Top, translated: Option<&Translated>) -> Value {
         "resolving": solo.resolving,
         "predict": venue_json(top, &solo.url, solo.volume24h, solo.liquidity),
         "width": round_opt(spread(top), 5),
-        "reward": solo.reward_rate,
+        "reward": reward_json(&solo.reward, solo.reward.active(now_secs), top),
+        "reward_next": solo.reward.upcoming(now_secs).map(span_json),
     })
 }
 
@@ -799,16 +851,20 @@ async fn solos(State(ctx): State<Ctx>, Query(query): Query<SoloQuery>) -> Json<V
     let (min_volume, max_width) = (number(&query.min_predict_volume), number(&query.max_width));
     let two_sided = flag(&query.two_sided, false);
     let (show_rounds, show_resolving) = (flag(&query.rounds, false), flag(&query.resolving, false));
+    let (rewarded, min_reward) = (flag(&query.rewarded, false), number(&query.min_reward));
+    let now_secs = now_ms() / 1000;
 
     let translations = ctx.app.translations();
-    let mut rows: Vec<(&Solo, &Top)> = snapshot
+    // Rounds of up/down series that pass every other filter: what leaving them out hides.
+    let mut hidden_rounds = 0;
+    // Each market with its top of book and the reward period running now.
+    let mut rows: Vec<(&Solo, &Top, Option<RewardSpan>)> = snapshot
         .catalog
         .solos
         .iter()
         .zip(&snapshot.solo_tops)
         .filter(|(solo, top)| {
-            (show_rounds || !solo.round)
-                && (show_resolving || !solo.resolving)
+            (show_resolving || !solo.resolving)
                 && (!two_sided || top.two_sided())
                 && groups.as_ref().is_none_or(|g| g.contains(&solo.group))
                 && min_volume.is_none_or(|min| solo.volume24h >= min)
@@ -819,13 +875,23 @@ async fn solos(State(ctx): State<Ctx>, Query(query): Query<SoloQuery>) -> Json<V
                     translations.get(solo.id).map(Arc::as_ref),
                 )
         })
+        .map(|(solo, top)| (solo, top, solo.reward.active(now_secs)))
+        .filter(|(_, _, reward)| {
+            (!rewarded || reward.is_some())
+                && min_reward.is_none_or(|min| reward.is_some_and(|span| span.rate >= min))
+        })
+        .filter(|(solo, _, _)| {
+            let kept = show_rounds || !solo.round;
+            hidden_rounds += usize::from(!kept);
+            kept
+        })
         .collect();
 
     let sort = query.sort.as_deref().unwrap_or("predict_volume");
     let descending = query.order.as_deref() != Some("asc");
-    let figure = |(solo, top): &(&Solo, &Top)| match sort {
+    let figure = |(solo, top, reward): &(&Solo, &Top, Option<RewardSpan>)| match sort {
         "predict_liquidity" => Some(solo.liquidity),
-        "reward" => solo.reward_rate,
+        "reward" => reward.map(|span| span.rate),
         "width" => spread(top),
         "mid" => top.mid(),
         _ => Some(solo.volume24h),
@@ -838,19 +904,24 @@ async fn solos(State(ctx): State<Ctx>, Query(query): Query<SoloQuery>) -> Json<V
 
     let summary = json!({
         "matching": rows.len(),
-        "two_sided": rows.iter().filter(|(_, top)| top.two_sided()).count(),
-        "rewarded": rows.iter().filter(|(solo, _)| solo.reward_rate.is_some()).count(),
-        "volume24h": round(rows.iter().map(|(solo, _)| solo.volume24h).sum(), 0),
-        "liquidity": round(rows.iter().map(|(solo, _)| solo.liquidity).sum(), 0),
+        "two_sided": rows.iter().filter(|(_, top, _)| top.two_sided()).count(),
+        "rewarded": rows.iter().filter(|(_, _, reward)| reward.is_some()).count(),
+        "reward_rate": round(rows.iter().filter_map(|(_, _, reward)| *reward).map(|span| span.rate).sum(), 0),
+        "volume24h": round(rows.iter().map(|(solo, _, _)| solo.volume24h).sum(), 0),
+        "liquidity": round(rows.iter().map(|(solo, _, _)| solo.liquidity).sum(), 0),
+        "hidden_rounds": hidden_rounds,
     });
     let (offset, limit) = page_of(&query.offset, &query.limit);
     let shown = || rows.iter().skip(offset).take(limit);
     let page: Vec<Value> = shown()
-        .map(|(solo, top)| solo_json(solo, top, translations.get(solo.id).map(Arc::as_ref)))
+        .map(|(solo, top, _)| {
+            let translated = translations.get(solo.id).map(Arc::as_ref);
+            solo_json(solo, top, now_secs, translated)
+        })
         .collect();
     let untranslated: Vec<&str> = shown()
-        .filter(|(solo, _)| translations.get(solo.id).is_none())
-        .map(|(solo, _)| solo.category_slug.as_str())
+        .filter(|(solo, _, _)| translations.get(solo.id).is_none())
+        .map(|(solo, _, _)| solo.category_slug.as_str())
         .collect();
     drop(translations);
     let titles_pending = ctx.expect_titles(&query.lang, untranslated);
@@ -1108,9 +1179,10 @@ async fn solo_detail(State(ctx): State<Ctx>, Path(id): Path<u64>) -> Result<Resp
     }
     .map_err(upstream_failed)?;
     let translated = ctx.translated(id, &solo.category_slug);
+    let (now, top) = (now_ms(), book.top());
     let detail = json!({
-        "at": now_ms(),
-        "market": solo_json(solo, &book.top(), translated.as_deref()),
+        "at": now,
+        "market": solo_json(solo, &top, now / 1000, translated.as_deref()),
         "info": { "fee_bps": solo.fee_bps, "precision": solo.precision },
         "book": book_json(&book),
     });

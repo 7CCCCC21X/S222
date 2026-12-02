@@ -1,6 +1,6 @@
 // Names, the reader's title language, and the tags shown beside a market.
 
-import { h } from "./util.js";
+import { h, cents, count, dateTime, dateTimeYear } from "./util.js";
 
 export const GROUPS = {
   sports: "体育",
@@ -65,13 +65,55 @@ export function outcomesOf(row, venue = "predict") {
   return Array.isArray(row.outcomes) ? row.outcomes : row.outcomes[venue];
 }
 
+// ── Predict Points ─────────────────────────────────────────────────────────
+
+/** What a resting order needs to earn points on a market, in a few words: "价差 ≤ 6¢ · ≥ 100 份". */
+export function rewardTerms(reward) {
+  const terms = [];
+  if (reward.max_spread != null) terms.push(`价差 ≤ ${cents(reward.max_spread)}`);
+  if (reward.min_shares != null) terms.push(`≥ ${count(reward.min_shares)} 份`);
+  return terms.join(" · ");
+}
+
+/** Whether the market is earning right now, as Predict's spread rule has it. */
+export function rewardState(reward) {
+  if (reward.counting === false) return "现在买卖价差过宽，暂不计分";
+  if (reward.counting == null) return "现在只有单边报价";
+  return "现在计分中";
+}
+
+/** The reward period after the running one, in a few words: "12-02 15:15 起 500 PP/时". */
+export const rewardNext = (next) => `${dateTime(next.starts)} 起 ${count(next.rate)} PP/时`;
+
+/** A market's reward periods spelled out, for a tooltip: the running one, then the next. */
+export function rewardNote(reward, next) {
+  const lines = [];
+  if (reward) {
+    lines.push(`Predict 积分已激活：每小时 ${count(reward.rate)} PP，由符合条件的挂单分享`);
+    if (reward.ends != null) lines.push(`本期到 ${dateTimeYear(reward.ends)}`);
+    const terms = [];
+    if (reward.max_spread != null) terms.push(`买一卖一相差不超过 ${cents(reward.max_spread)}`);
+    if (reward.min_shares != null) terms.push(`单笔挂单至少 ${count(reward.min_shares)} 份`);
+    if (terms.length) lines.push(`计分条件：${terms.join("，")}`);
+    lines.push(rewardState(reward));
+  } else {
+    lines.push("Predict 积分现在没有激活");
+  }
+  if (next) lines.push(`下一期：${rewardNext(next)}`);
+  return lines.join("\n");
+}
+
 // ── tags ───────────────────────────────────────────────────────────────────
 
 const tag = (label, title, warn) => h("span", { class: warn ? "tag warn" : "tag", title }, label);
 
-/** The small labels under a market's title: its topic and anything to be careful about. */
-export function tagsOf(row) {
+/**
+ * The small labels under a market's title: its topic and anything to be careful
+ * about. `points` adds the Predict Points on offer, where no column shows them.
+ */
+export function tagsOf(row, { points = true } = {}) {
   const tags = [tag(GROUPS[row.group] ?? row.group)];
+  if (points && row.reward) tags.push(tag(`积分 ${count(row.reward.rate)} PP/时`, rewardNote(row.reward, row.reward_next)));
   if (row.round) tags.push(tag("涨跌轮次", "滚动开盘的涨跌盘，每期只存活几分钟到一天"));
   if (row.in_play) tags.push(tag("● 进行中", "比赛已经开始，价格跳动快，价差多为瞬时", true));
   else if (row.match) tags.push(tag("单场比赛", "一场比赛的市场，赛后很快结算"));

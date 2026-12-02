@@ -40,16 +40,35 @@ fn predict_market(id: u64, question: &str, condition: Option<&str>, trading: &st
     })
 }
 
+/// Gives a market a reward period that is running: `rate` points an hour, for as
+/// long as its best bid and ask are no further apart than `max_spread`. A day at
+/// ten times the rate follows it.
+fn rewarded(mut market: Value, rate: u32, max_spread: f64) -> Value {
+    let period = json!({ "hourlyRate": rate, "startsAt": "2020-01-01T00:00:00.000Z", "endsAt": REWARDS_END });
+    let next = json!({ "hourlyRate": rate * 10, "startsAt": REWARDS_END, "endsAt": "2099-01-02T00:00:00.000Z" });
+    market["rewards"] = json!({ "current": period, "schedule": [period, next] });
+    market["spreadThreshold"] = json!(max_spread);
+    market["shareThreshold"] = json!(100);
+    market
+}
+
+const REWARDS_END: &str = "2099-01-01T00:00:00.000Z";
+/// `REWARDS_END` in unix seconds.
+const REWARDS_END_SECS: i64 = 4_070_908_800;
+
 /// Predict's listing, two pages: an arbitrage, a fair market, an unlinked one, one
-/// that is not open for taking, and one whose Polymarket twin has closed.
+/// that is not open for taking, and one whose Polymarket twin has closed. The second
+/// and the third pay rewards; the third's book is too wide to earn them.
 fn predict_pages() -> [Vec<Value>; 2] {
+    let second = predict_market(2, "Will the second thing happen?", Some("0xbbb"), "OPEN");
+    let third = predict_market(3, "Only on Predict", None, "OPEN");
     [
         vec![
             predict_market(1, "Will the first thing happen?", Some("0xAAA"), "OPEN"),
-            predict_market(2, "Will the second thing happen?", Some("0xbbb"), "OPEN"),
+            rewarded(second, 50, 0.06),
         ],
         vec![
-            predict_market(3, "Only on Predict", None, "OPEN"),
+            rewarded(third, 300, 0.02),
             predict_market(4, "Not matching yet", Some("0xddd"), "MATCHING_NOT_ENABLED"),
             predict_market(5, "Closed on Polymarket", Some("0xeee"), "OPEN"),
         ],
@@ -717,6 +736,89 @@ async fn chinese_titles_are_fetched_served_and_searchable() {
     assert_eq!(detail["pair"]["title_zh"], "第一件事会发生吗？");
     let (_, status) = get_json(&format!("{api}/api/status")).await;
     assert_eq!(status["translations"]["markets"], 1);
+}
+
+#[tokio::test]
+async fn predict_points_can_be_filtered_and_summed() {
+    let (_venues, config) = start_venues(Some(KEY)).await;
+    let app = App::new(config);
+    app.run_once().await.unwrap();
+    let api = serve(crate::api::router(app.clone())).await;
+    let terms = |rate: f64, max_spread: f64, counting: bool| json!({ "rate": rate, "ends": REWARDS_END_SECS, "max_spread": max_spread, "min_shares": 100.0, "counting": counting });
+
+    // Of the two pairs, the second has a reward period running, and a book tight enough to earn.
+    let (_, board) = get_json(&format!("{api}/api/pairs?sort=reward")).await;
+    let ids: Vec<u64> = board["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(ids, [2, 1]);
+    assert_eq!(board["rows"][0]["reward"], terms(50.0, 0.06, true));
+    assert_eq!(board["rows"][1]["reward"], Value::Null);
+    // The period after the running one is announced too.
+    assert_eq!(
+        board["rows"][0]["reward_next"],
+        json!({ "rate": 500.0, "starts": REWARDS_END_SECS, "ends": REWARDS_END_SECS + 86_400 })
+    );
+    assert_eq!(board["rows"][1]["reward_next"], Value::Null);
+    let summary = &board["summary"];
+    assert_eq!(
+        (
+            summary["rewarded"].as_u64(),
+            summary["reward_rate"].as_f64(),
+            summary["hidden_matches"].as_u64()
+        ),
+        (Some(1), Some(50.0), Some(0))
+    );
+
+    let pairs = async |query: &str| get_json(&format!("{api}/api/pairs?{query}")).await.1;
+    let only = pairs("rewarded=1").await;
+    assert_eq!(
+        (only["total"].as_u64(), only["rows"][0]["id"].as_u64()),
+        (Some(1), Some(2))
+    );
+    assert_eq!(pairs("min_reward=50").await["total"], 1);
+    assert_eq!(pairs("min_reward=51").await["total"], 0);
+    // The rewarded pair is a single fixture. Hiding fixtures says how many it hid.
+    let hidden = pairs("rewarded=1&matches=none").await;
+    assert_eq!(
+        (
+            hidden["total"].as_u64(),
+            hidden["summary"]["hidden_matches"].as_u64()
+        ),
+        (Some(0), Some(1))
+    );
+    // Without the reward filter, only what the other filters let through is counted as hidden.
+    assert_eq!(
+        pairs("matches=none&q=first").await["summary"]["hidden_matches"],
+        0
+    );
+
+    // The Predict-only market pays more, but its book is wider than its rewards allow.
+    let solos = async |query: &str| get_json(&format!("{api}/api/solo?{query}")).await.1;
+    let solo = solos("rewarded=1").await;
+    assert_eq!(solo["total"], 1);
+    assert_eq!(solo["rows"][0]["reward"], terms(300.0, 0.02, false));
+    assert_eq!(
+        (
+            solo["summary"]["rewarded"].as_u64(),
+            solo["summary"]["reward_rate"].as_f64()
+        ),
+        (Some(1), Some(300.0))
+    );
+    assert_eq!(solos("min_reward=300").await["total"], 1);
+    assert_eq!(solos("min_reward=301").await["total"], 0);
+
+    // The detail views carry the same terms.
+    let (_, detail) = get_json(&format!("{api}/api/pairs/2")).await;
+    assert_eq!(detail["pair"]["reward"], terms(50.0, 0.06, true));
+    let (_, detail) = get_json(&format!("{api}/api/solo/3")).await;
+    assert_eq!(detail["market"]["reward"], terms(300.0, 0.02, false));
+    assert_eq!(detail["market"]["reward_next"]["rate"], 3000.0);
+    let (_, detail) = get_json(&format!("{api}/api/pairs/1")).await;
+    assert_eq!(detail["pair"]["reward"], Value::Null);
 }
 
 #[tokio::test]

@@ -221,6 +221,7 @@ async fn match_page(app: Arc<App>, markets: Vec<Market>) -> Result<Vec<Pair>, Ap
         .filter(|t| t.accepting_orders != Some(false))
         .map(|t| (t.condition_id.to_lowercase(), t))
         .collect();
+    let now_secs = chrono::Utc::now().timestamp();
     Ok(markets
         .iter()
         .filter_map(|market| {
@@ -228,7 +229,7 @@ async fn match_page(app: Arc<App>, markets: Vec<Market>) -> Result<Vec<Pair>, Ap
                 .polymarket_condition_ids
                 .iter()
                 .find_map(|id| by_condition.get(&id.to_lowercase()))?;
-            Pair::build(market, twin)
+            Pair::build(market, twin, now_secs)
         })
         .collect())
 }
@@ -262,9 +263,12 @@ async fn refresh_catalog(app: &Arc<App>) -> Result<Catalog, ApiError> {
             .filter(tradable)
             .partition(|m| !m.polymarket_condition_ids.is_empty());
         catalog.linked += linked.len();
-        catalog
-            .solos
-            .extend(unlinked.iter().filter_map(Solo::build));
+        let now_secs = chrono::Utc::now().timestamp();
+        catalog.solos.extend(
+            unlinked
+                .iter()
+                .filter_map(|market| Solo::build(market, now_secs)),
+        );
         if !linked.is_empty() {
             matching.push_back(tokio::spawn(match_page(app.clone(), linked)));
         }

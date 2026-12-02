@@ -123,6 +123,11 @@ export function dateTime(seconds) {
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+/** A unix time in seconds as local "YYYY-MM-DD HH:mm", for moments that may be years away. */
+export function dateTimeYear(seconds) {
+  return `${new Date(seconds * 1000).getFullYear()}-${dateTime(seconds)}`;
+}
+
 /** A unix time in seconds as local "HH:mm". */
 export function clock(seconds) {
   const d = new Date(seconds * 1000);

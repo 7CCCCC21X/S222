@@ -299,6 +299,18 @@ where
     Ok(<Option<T> as serde::Deserialize>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+/// Decodes an optional part of an item, giving `None` rather than an error when
+/// it is missing, `null` or in an unexpected shape: a part the item can do
+/// without should not cost the whole item.
+pub fn soft<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
+}
+
 /// Decodes a number that some endpoints send as a JSON number and others as a
 /// decimal string. Anything else, including `null` and `""`, is `None`.
 pub fn flexible_number<'de, D: serde::Deserializer<'de>>(
