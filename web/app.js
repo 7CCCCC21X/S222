@@ -435,18 +435,47 @@ const wantsPoints = () => filters.rewarded || Number.parseFloat(filters.minRewar
  * bring it back: single fixtures among the pairs, up/down rounds among the rest.
  */
 function hiddenNote(summary) {
-  const reveal = (change) => () => {
-    Object.assign(filters, change);
-    onFiltersChanged();
-  };
   if (isSolo()) {
     if (!(summary.hidden_rounds > 0)) return null;
-    return { text: `另有 ${count(summary.hidden_rounds)} 个涨跌轮次没有显示`, reveal: reveal({ rounds: true }) };
+    return { text: `另有 ${count(summary.hidden_rounds)} 个涨跌轮次没有显示`, label: "显示", action: change({ rounds: true }) };
   }
   if (!(summary.hidden_matches > 0)) return null;
   const what = filters.matches === "pregame" ? "进行中的比赛盘" : "比赛盘";
-  return { text: `另有 ${count(summary.hidden_matches)} 个${what}被隐藏`, reveal: reveal({ matches: "all" }) };
+  return { text: `另有 ${count(summary.hidden_matches)} 个${what}被隐藏`, label: "显示", action: change({ matches: "all" }) };
 }
+
+/** A click handler that changes some filters and fetches again. */
+const change = (changes) => () => {
+  Object.assign(filters, changes);
+  onFiltersChanged();
+};
+
+/** Every filter at its widest, so that nothing but the search decides what is listed. */
+const WIDEST = { matches: "all", resolving: true, rounds: true, minMaker: "", maxWidth: "" };
+
+/**
+ * What the search found that the other filters keep off the list, and a way to
+ * list it all. Takes the place of the note above while a search is on: what it
+ * found includes whatever that note would count.
+ */
+function searchNote() {
+  const keptOut = (data.found ?? 0) - data.total;
+  if (!(keptOut > 0)) return null;
+  const everything = change({ ...DEFAULTS, ...WIDEST, mode: filters.mode, q: filters.q });
+  return { text: `这个搜索共找到 ${count(data.found)} 个，另外 ${count(keptOut)} 个被其他筛选条件挡住`, label: "全部显示", action: everything };
+}
+
+/** Where else the same search finds something: the other kind of market. */
+function elsewhereNote() {
+  if (!(data.elsewhere > 0)) return null;
+  const go = (mode) => change({ mode, sort: "", order: "desc" });
+  return isSolo()
+    ? { text: `配对市场里还有 ${count(data.elsewhere)} 个符合搜索`, label: "去看", action: go("taker") }
+    : { text: `「Predict 独立」里还有 ${count(data.elsewhere)} 个符合搜索`, label: "去看", action: go("solo") };
+}
+
+/** Whether the search box holds a link to one of the venues. */
+const searchesByLink = () => /(predict\.fun|polymarket\.com)\//i.test(filters.q);
 
 function renderBoard() {
   for (const el of [$("#gap-chart"), $("#pairs"), $("#kpis")]) el.classList.remove("refetching");
@@ -505,11 +534,15 @@ function marketCell(row) {
 
 /** Why the list is empty, as far as this page can tell. */
 function emptyMessage() {
+  // The search found something that is not on this list: the footer says where.
+  if (data.found > 0) return `搜到了 ${count(data.found)} 个市场，但都被其他筛选条件挡住了。点表格下方的「全部显示」。`;
+  if (data.elsewhere > 0) return "这个视图里没有符合搜索的市场，另一个视图里有，见表格下方。";
   // A search in Chinese only finds markets whose Chinese title has been fetched.
   const waiting = status?.translations?.waiting ?? 0;
   if (waiting > 0 && /[^\x00-\x7f]/.test(filters.q)) {
     return `暂时没有搜到。中文标题还在抓取（还剩 ${count(waiting)} 个事件），抓到后这里会自动出现；也可以先用英文搜索。`;
   }
+  if (searchesByLink()) return "没有找到这个网址对应的市场：它可能已经结束、还没有开放交易，或者这不是某个市场或事件的页面。";
   return "没有符合当前筛选的市场。放宽条件或点「重置筛选」试试。";
 }
 
@@ -545,9 +578,12 @@ function renderTable() {
   if (summary?.rewarded > 0 && !wantsPoints()) notes.push(`其中 ${count(summary.rewarded)} 个积分已激活，合计 ${count(summary.reward_rate)} PP/时`);
   // Titles the server is about to fetch; those Predict has no translation for stay in English.
   if (language() === "zh" && rows.length > 0 && data.titles_pending > 0) notes.push("部分中文标题还在抓取，稍后自动补上");
-  const hidden = summary ? hiddenNote(summary) : null;
   const footer = [notes.join(" · ")];
-  if (hidden) footer.push(` · ${hidden.text} `, h("button", { type: "button", class: "link-btn", onclick: hidden.reveal }, "显示"));
+  // What is not on the list although it might be looked for, each with a way to get to it.
+  const pointers = current && summary ? [searchNote() ?? hiddenNote(summary), elsewhereNote()] : [];
+  for (const pointer of pointers.filter(Boolean)) {
+    footer.push(` · ${pointer.text} `, h("button", { type: "button", class: "link-btn", onclick: pointer.action }, pointer.label));
+  }
   $("#table-count").replaceChildren(...footer);
   $("#more").hidden = rows.length >= total || limit >= MAX_ROWS;
 }

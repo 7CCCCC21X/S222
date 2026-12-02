@@ -416,36 +416,152 @@ impl Fixtures {
     }
 }
 
-/// What a reader typed into the search box: words that must all be found in what
-/// is written about a market, in any of its texts and in any order.
+/// What a reader typed or pasted into the search box. Every part has to hold for
+/// a market: words are looked for in what is written about it, in any of its
+/// texts and in any order; a link has to lead to it.
 struct Search {
     words: Vec<String>,
+    links: Vec<Link>,
     /// Whether a word holds anything beyond ASCII, Chinese in practice.
     beyond_ascii: bool,
 }
 
-impl Search {
-    fn parse(raw: &Option<String>) -> Search {
-        let words: Vec<String> = raw
-            .as_deref()
-            .unwrap_or_default()
-            .split_whitespace()
-            .map(fold)
-            .collect();
-        let beyond_ascii = words.iter().any(|word| !word.is_ascii());
-        Search {
-            words,
-            beyond_ascii,
+/// What a market can be found by.
+struct Subject<'a> {
+    /// What is written about it: its question on each venue, its translated
+    /// question, and the translated title of the event it belongs to.
+    texts: [&'a str; 4],
+    /// The slug of that event on Predict, which also ends the address of its page there.
+    category_slug: &'a str,
+    /// Its page on Polymarket. Empty for a market only Predict lists.
+    poly_url: &'a str,
+}
+
+impl<'a> Subject<'a> {
+    fn of_pair(pair: &'a Pair, translations: &'a Translations) -> Subject<'a> {
+        Subject {
+            texts: [
+                pair.question.as_str(),
+                pair.poly_question.as_str(),
+                translations
+                    .get(pair.id)
+                    .map_or("", |translated| translated.question.as_str()),
+                translations.category(&pair.category_slug).unwrap_or(""),
+            ],
+            category_slug: &pair.category_slug,
+            poly_url: &pair.poly_url,
         }
     }
 
-    /// Whether every word is found in the texts of one market: its question in
-    /// either language, the title of the event it belongs to, that event's slug.
-    fn finds<'a>(&self, texts: impl IntoIterator<Item = &'a str>) -> bool {
+    fn of_solo(solo: &'a Solo, translations: &'a Translations) -> Subject<'a> {
+        Subject {
+            texts: [
+                solo.question.as_str(),
+                "",
+                translations
+                    .get(solo.id)
+                    .map_or("", |translated| translated.question.as_str()),
+                translations.category(&solo.category_slug).unwrap_or(""),
+            ],
+            category_slug: &solo.category_slug,
+            poly_url: "",
+        }
+    }
+}
+
+/// A pasted link to a page on Predict or Polymarket, reduced to the last part of
+/// its path. That is the slug of an event, or of one market of an event:
+/// `predict.fun/zh-cn/market/{event}`, `polymarket.com/event/{event}` and
+/// `polymarket.com/event/{event}/{market}` are the shapes seen. The venues name
+/// their events alike, so the slug is tried against both whichever site it came from.
+#[derive(Debug, PartialEq)]
+struct Link {
+    slug: String,
+    /// How the address of one market's page on Polymarket ends.
+    market_ending: String,
+    /// What the address of any market of an event on Polymarket holds.
+    event_part: String,
+}
+
+impl Link {
+    /// Reads a lower-cased word as a link. `None` for anything that is not an
+    /// address on one of the two venues, or has no path to speak of.
+    fn parse(word: &str) -> Option<Link> {
+        let address = ["https://", "http://"]
+            .iter()
+            .find_map(|scheme| word.strip_prefix(scheme))
+            .unwrap_or(word);
+        let path = address.split(['?', '#']).next().unwrap_or_default();
+        let mut segments = path.split('/').filter(|segment| !segment.is_empty());
+        let host = segments.next()?;
+        let on = |site: &str| {
+            host == site
+                || host
+                    .strip_suffix(site)
+                    .is_some_and(|sub| sub.ends_with('.'))
+        };
+        if !on("predict.fun") && !on("polymarket.com") {
+            return None;
+        }
+        // Whatever clung to the end when it was copied out of a sentence is not part of it.
+        let is_slug_char = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+        let slug = segments.next_back()?.trim_end_matches(|c| !is_slug_char(c));
+        (!slug.is_empty()).then(|| Link {
+            slug: slug.to_string(),
+            market_ending: format!("/{slug}"),
+            event_part: format!("/event/{slug}/"),
+        })
+    }
+
+    fn leads_to(&self, market: &Subject) -> bool {
+        market.category_slug.eq_ignore_ascii_case(&self.slug)
+            || market.poly_url.ends_with(&self.market_ending)
+            || market.poly_url.contains(&self.event_part)
+    }
+}
+
+impl Search {
+    fn parse(raw: &Option<String>) -> Search {
+        let mut search = Search {
+            words: Vec::new(),
+            links: Vec::new(),
+            beyond_ascii: false,
+        };
+        for word in raw.as_deref().unwrap_or_default().split_whitespace() {
+            let word = fold(word);
+            match Link::parse(&word) {
+                Some(link) => search.links.push(link),
+                None => {
+                    search.beyond_ascii |= !word.is_ascii();
+                    search.words.push(word);
+                }
+            }
+        }
+        search
+    }
+
+    /// Whether the search asks for anything.
+    fn is_active(&self) -> bool {
+        !self.words.is_empty() || !self.links.is_empty()
+    }
+
+    fn finds(&self, market: &Subject) -> bool {
+        self.links.iter().all(|link| link.leads_to(market)) && self.finds_words(market)
+    }
+
+    /// Whether every word is found in what is written about the market, or in
+    /// the slug of its event.
+    fn finds_words(&self, market: &Subject) -> bool {
         if self.words.is_empty() {
             return true;
         }
-        let spaced = texts.into_iter().map(fold).collect::<Vec<_>>().join("\n");
+        let spaced = market
+            .texts
+            .iter()
+            .chain([&market.category_slug])
+            .map(|text| fold(text))
+            .collect::<Vec<_>>()
+            .join("\n");
         if !self.beyond_ascii {
             return self.words.iter().all(|word| spaced.contains(word.as_str()));
         }
@@ -475,31 +591,6 @@ fn fold(text: &str) -> String {
         })
         .flat_map(char::to_lowercase)
         .collect()
-}
-
-/// The texts a pair can be searched by.
-fn pair_texts<'a>(pair: &'a Pair, translations: &'a Translations) -> [&'a str; 5] {
-    [
-        pair.question.as_str(),
-        pair.poly_question.as_str(),
-        pair.category_slug.as_str(),
-        translations
-            .get(pair.id)
-            .map_or("", |translated| translated.question.as_str()),
-        translations.category(&pair.category_slug).unwrap_or(""),
-    ]
-}
-
-/// The texts a Predict-only market can be searched by.
-fn solo_texts<'a>(solo: &'a Solo, translations: &'a Translations) -> [&'a str; 4] {
-    [
-        solo.question.as_str(),
-        solo.category_slug.as_str(),
-        translations
-            .get(solo.id)
-            .map_or("", |translated| translated.question.as_str()),
-        translations.category(&solo.category_slug).unwrap_or(""),
-    ]
 }
 
 fn wants_chinese(lang: &Option<String>) -> bool {
@@ -742,18 +833,25 @@ async fn pairs(State(ctx): State<Ctx>, Query(query): Query<PairsQuery>) -> Json<
     let translations = ctx.app.translations();
     // Single fixtures that pass every other filter: what the fixture choice alone hides.
     let mut hidden_matches = 0;
+    // What the search finds before any other filter has its say, so that a reader
+    // can be told when those are what stands between them and a market.
+    let (searching, mut found) = (search.is_active(), 0);
     let mut rows: Vec<Row> = snapshot
         .catalog
         .pairs
         .iter()
         .zip(&snapshot.states)
+        .filter(|(pair, _)| {
+            let hit = !searching || search.finds(&Subject::of_pair(pair, &translations));
+            found += usize::from(hit);
+            hit
+        })
         .filter(|(pair, state)| {
             (show_resolving || !pair.resolving)
                 && (!two_sided || state.two_sided())
                 && groups.as_ref().is_none_or(|g| g.contains(&pair.group))
                 && min_volume.is_none_or(|min| pair.predict_volume24h >= min)
                 && min_liquidity.is_none_or(|min| pair.poly_liquidity >= min)
-                && search.finds(pair_texts(pair, &translations))
         })
         .map(|(pair, state)| Row::new(pair, state, now_secs))
         .filter(|row| {
@@ -836,6 +934,17 @@ async fn pairs(State(ctx): State<Ctx>, Query(query): Query<PairsQuery>) -> Json<
         .filter(|row| translations.get(row.pair.id).is_none())
         .map(|row| row.pair.category_slug.as_str())
         .collect();
+    // What the same search finds among the markets only Predict lists, so that
+    // someone looking for one of those from here can be pointed to it.
+    let elsewhere = match searching {
+        true => snapshot
+            .catalog
+            .solos
+            .iter()
+            .filter(|solo| search.finds(&Subject::of_solo(solo, &translations)))
+            .count(),
+        false => 0,
+    };
     drop(translations);
     let titles_pending = ctx.expect_titles(&query.lang, untranslated);
 
@@ -845,6 +954,8 @@ async fn pairs(State(ctx): State<Ctx>, Query(query): Query<PairsQuery>) -> Json<
         "offset": offset,
         "rows": page,
         "titles_pending": titles_pending,
+        "found": searching.then_some(found),
+        "elsewhere": elsewhere,
         "points": points,
         "summary": summary,
     }))
@@ -921,19 +1032,25 @@ async fn solos(State(ctx): State<Ctx>, Query(query): Query<SoloQuery>) -> Json<V
     let translations = ctx.app.translations();
     // Rounds of up/down series that pass every other filter: what leaving them out hides.
     let mut hidden_rounds = 0;
+    // What the search finds before any other filter has its say.
+    let (searching, mut found) = (search.is_active(), 0);
     // Each market with its top of book and the reward period running now.
     let mut rows: Vec<(&Solo, &Top, Option<RewardSpan>)> = snapshot
         .catalog
         .solos
         .iter()
         .zip(&snapshot.solo_tops)
+        .filter(|(solo, _)| {
+            let hit = !searching || search.finds(&Subject::of_solo(solo, &translations));
+            found += usize::from(hit);
+            hit
+        })
         .filter(|(solo, top)| {
             (show_resolving || !solo.resolving)
                 && (!two_sided || top.two_sided())
                 && groups.as_ref().is_none_or(|g| g.contains(&solo.group))
                 && min_volume.is_none_or(|min| solo.volume24h >= min)
                 && max_width.is_none_or(|max| spread(top).is_some_and(|width| width <= max + 1e-9))
-                && search.finds(solo_texts(solo, &translations))
         })
         .map(|(solo, top)| (solo, top, solo.reward.active(now_secs)))
         .filter(|(_, _, reward)| {
@@ -983,6 +1100,16 @@ async fn solos(State(ctx): State<Ctx>, Query(query): Query<SoloQuery>) -> Json<V
         .filter(|(solo, _, _)| translations.get(solo.id).is_none())
         .map(|(solo, _, _)| solo.category_slug.as_str())
         .collect();
+    // What the same search finds among the pairs.
+    let elsewhere = match searching {
+        true => snapshot
+            .catalog
+            .pairs
+            .iter()
+            .filter(|pair| search.finds(&Subject::of_pair(pair, &translations)))
+            .count(),
+        false => 0,
+    };
     drop(translations);
     let titles_pending = ctx.expect_titles(&query.lang, untranslated);
 
@@ -992,6 +1119,8 @@ async fn solos(State(ctx): State<Ctx>, Query(query): Query<SoloQuery>) -> Json<V
         "offset": offset,
         "rows": page,
         "titles_pending": titles_pending,
+        "found": searching.then_some(found),
+        "elsewhere": elsewhere,
         "summary": summary,
     }))
 }
@@ -1329,16 +1458,26 @@ mod tests {
         );
     }
 
+    /// A market of the event the search was first reported on, as it is searched.
+    fn newsom<'a>() -> Subject<'a> {
+        Subject {
+            texts: [
+                "Will Gavin Newsom win the 2028 Democratic presidential nomination?",
+                "Will Gavin Newsom win the 2028 Democratic presidential nomination?",
+                "加文·纽森会赢得 2028 年民主党总统候选人提名吗？",
+                "2028年民主党总统候选人",
+            ],
+            category_slug: "democratic-presidential-nominee-2028",
+            poly_url: "https://polymarket.com/event/democratic-presidential-nominee-2028/will-gavin-newsom-win-the-2028-democratic-presidential-nomination-568",
+        }
+    }
+
+    fn finds(query: &str) -> bool {
+        Search::parse(&Some(query.to_string())).finds(&newsom())
+    }
+
     #[test]
     fn search_reads_past_spacing_and_looks_at_every_text() {
-        // A market as it is searched: both questions, its event's slug and translated title.
-        let texts = [
-            "Will Gavin Newsom win the 2028 Democratic presidential nomination?",
-            "democratic-presidential-nominee-2028",
-            "加文·纽森会赢得 2028 年民主党总统候选人提名吗？",
-            "2028年民主党总统候选人",
-        ];
-        let finds = |query: &str| Search::parse(&Some(query.to_string())).finds(texts);
         // The event's title as Predict's page shows it.
         assert!(finds("2028年民主党总统候选人"));
         // The question, with the spaces Predict sets around the year or without them.
@@ -1353,9 +1492,90 @@ mod tests {
         // Latin words are only found as written, never across a space.
         assert!(finds("win the") && !finds("winthe"));
 
-        let nothing = Search::parse(&Some("  ".into()));
-        assert!(nothing.finds([""]) && Search::parse(&None).finds(texts));
+        assert!(finds("  ") && Search::parse(&None).finds(&newsom()));
+        assert!(!Search::parse(&Some("  ".into())).is_active());
         assert_eq!(fold("ＡＢＣ：１２３？　x"), "abc:123? x");
+    }
+
+    #[test]
+    fn a_pasted_link_finds_the_market_it_leads_to() {
+        // Predict's page of the event, as the address bar shows it or as it is copied.
+        assert!(finds(
+            "predict.fun/zh-cn/market/democratic-presidential-nominee-2028"
+        ));
+        assert!(finds(
+            "https://predict.fun/market/democratic-presidential-nominee-2028?ref=x#top"
+        ));
+        assert!(finds(
+            "HTTPS://WWW.PREDICT.FUN/market/Democratic-Presidential-Nominee-2028/"
+        ));
+        // Polymarket's page of the event, and of this one market.
+        assert!(finds(
+            "https://polymarket.com/event/democratic-presidential-nominee-2028"
+        ));
+        assert!(finds(
+            "https://polymarket.com/zh/event/democratic-presidential-nominee-2028/will-gavin-newsom-win-the-2028-democratic-presidential-nomination-568?tid=1"
+        ));
+        // A link narrows like any other part of the search.
+        assert!(finds(
+            "predict.fun/market/democratic-presidential-nominee-2028 纽森"
+        ));
+        assert!(!finds(
+            "predict.fun/market/democratic-presidential-nominee-2028 vance"
+        ));
+
+        // Another event, another market of this event, or only the start of this one's slug.
+        assert!(!finds(
+            "predict.fun/market/republican-presidential-nominee-2028"
+        ));
+        assert!(!finds(
+            "polymarket.com/event/democratic-presidential-nominee-2028/will-pete-buttigieg-win-568"
+        ));
+        assert!(!finds("predict.fun/market/democratic-presidential-nominee"));
+        // A market only Predict lists has no page on Polymarket to be found by, but
+        // the venues name their events alike, so the event's name still finds it.
+        let solo = Subject {
+            poly_url: "",
+            ..newsom()
+        };
+        let search = |query: &str| Search::parse(&Some(query.to_string()));
+        assert!(search("predict.fun/market/democratic-presidential-nominee-2028").finds(&solo));
+        assert!(search("polymarket.com/event/democratic-presidential-nominee-2028").finds(&solo));
+        assert!(
+            !search("polymarket.com/event/x/will-gavin-newsom-win-the-2028-democratic-presidential-nomination-568")
+                .finds(&solo)
+        );
+    }
+
+    #[test]
+    fn only_addresses_on_the_two_venues_are_read_as_links() {
+        let slug = |word: &str| Link::parse(word).map(|link| link.slug);
+        assert_eq!(
+            slug("predict.fun/zh-cn/market/some-event").as_deref(),
+            Some("some-event")
+        );
+        assert_eq!(
+            slug("https://polymarket.com/event/a/b?tid=1").as_deref(),
+            Some("b")
+        );
+        // Copied out of a sentence, with what followed it.
+        assert_eq!(
+            slug("https://predict.fun/market/some-event).").as_deref(),
+            Some("some-event")
+        );
+        // Words with a slash in them, other sites, and a venue's front page stay words.
+        for word in [
+            "o/u",
+            "2.5/3.5",
+            "up/down",
+            "https://example.com/market/x",
+            "predict.fun",
+            "https://polymarket.com/",
+        ] {
+            assert_eq!(Link::parse(word), None, "{word}");
+        }
+        // A site that merely ends the same way is not the venue.
+        assert_eq!(Link::parse("notpredict.fun/market/x"), None);
     }
 
     #[test]

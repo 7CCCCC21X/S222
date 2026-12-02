@@ -490,6 +490,48 @@ async fn scans_both_venues_and_serves_the_board() {
     };
     assert_eq!(total("q=second+thing").await, 1);
     assert_eq!(total("q=nothing-like-this").await, 0);
+    // A pasted link finds what it leads to: Predict's page of the event, or
+    // Polymarket's page of the event or of the one market.
+    assert_eq!(total("q=https://predict.fun/zh-cn/market/slug-1").await, 1);
+    assert_eq!(total("q=polymarket.com/event/first-event").await, 1);
+    assert_eq!(
+        total("q=https://polymarket.com/event/first-event/first?tid=1").await,
+        1
+    );
+    assert_eq!(total("q=https://polymarket.com/market/second").await, 1);
+    assert_eq!(total("q=https://predict.fun/market/slug-9").await, 0);
+    assert_eq!(total("q=https://predict.fun/market/slug-1+second").await, 0);
+    // The third market is only on Predict. Its link finds no pair, but the answer
+    // says that the other list has it, and the other way round.
+    let found = async |list: &str, query: &str| {
+        let (_, body) = get_json(&format!("{api}/api/{list}?{query}")).await;
+        (body["total"].as_u64().unwrap(), body["elsewhere"].as_u64())
+    };
+    assert_eq!(
+        found("pairs", "q=predict.fun/market/slug-3").await,
+        (0, Some(1))
+    );
+    assert_eq!(
+        found("solo", "q=predict.fun/market/slug-3").await,
+        (1, Some(0))
+    );
+    assert_eq!(found("solo", "q=first").await, (0, Some(1)));
+    // Without a search there is nowhere to point.
+    assert_eq!(found("pairs", "").await, (2, Some(0)));
+    // A search says what it found before the other filters had their say: here the
+    // second market, which hiding single fixtures then keeps off the list.
+    let (_, kept_out) = get_json(&format!("{api}/api/pairs?q=second&matches=none")).await;
+    assert_eq!(
+        (kept_out["total"].as_u64(), kept_out["found"].as_u64()),
+        (Some(0), Some(1))
+    );
+    let (_, plain) = get_json(&format!("{api}/api/pairs")).await;
+    assert_eq!(plain["found"], Value::Null);
+    let (_, solo) = get_json(&format!("{api}/api/solo?q=predict&min_predict_volume=1000")).await;
+    assert_eq!(
+        (solo["total"].as_u64(), solo["found"].as_u64()),
+        (Some(0), Some(1))
+    );
     assert_eq!(total("crossed=1").await, 1);
     assert_eq!(total("groups=sports").await, 1);
     assert_eq!(total("groups=sports,economics").await, 2);
