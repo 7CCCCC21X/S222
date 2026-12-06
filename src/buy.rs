@@ -121,18 +121,57 @@ pub fn quote(
     })
 }
 
+/// The widest Polymarket spread the page lists by default, in USD: past it, its
+/// prices say little about what an outcome is worth.
+pub const LISTED_POLY_WIDTH: f64 = 0.03;
+
 /// How much less the cheaper outcome costs on Predict, fee included, than
-/// Polymarket's mid price for it, at the top of both books. Picks the pairs whose
-/// full books a scan reads besides the crossing ones.
+/// Polymarket's ask for it, at the top of both books: the list's default measure.
+/// Picks the pairs whose full books a scan reads besides the crossing ones.
 pub fn top_discount(pair: &Pair, state: &PairState) -> Option<f64> {
     Outcome::BOTH
         .into_iter()
         .filter_map(|outcome| {
             let ask = outcome.top(&state.predict).ask?;
-            let mid = outcome.top(&state.poly).mid()?;
-            Some(mid - pair.predict_fee().unit_cost(ask))
+            let reference = Anchor::Ask.price(&outcome.top(&state.poly))?;
+            Some(reference - pair.predict_fee().unit_cost(ask))
         })
         .max_by(f64::total_cmp)
+}
+
+/// Of the outcomes a least discount keeps off a list, the one that comes closest
+/// for the budget: what to point to when nothing is listed.
+pub struct Nearest<T> {
+    best: Option<(T, f64)>,
+}
+
+impl<T> Default for Nearest<T> {
+    fn default() -> Self {
+        Self { best: None }
+    }
+}
+
+impl<T> Nearest<T> {
+    /// Whether an outcome whose best offer leaves `at_best` a share could still come
+    /// closer. A budget that reaches past the best offer only pays more a share, so
+    /// a book is worth walking for this only if its best offer beats the closest so far.
+    pub fn may_beat(&self, at_best: f64) -> bool {
+        self.best
+            .as_ref()
+            .is_none_or(|(_, discount)| at_best > *discount)
+    }
+
+    /// Weighs an outcome by the discount its budget gets, not by its best offer:
+    /// a few shares offered cheaply say nothing of what the budget pays.
+    pub fn offer(&mut self, item: T, discount: f64) {
+        if self.may_beat(discount) {
+            self.best = Some((item, discount));
+        }
+    }
+
+    pub fn into_inner(self) -> Option<T> {
+        self.best.map(|(item, _)| item)
+    }
 }
 
 #[cfg(test)]
@@ -334,5 +373,51 @@ mod tests {
         assert_eq!(Anchor::parse(Some("bid")), Anchor::Bid);
         assert_eq!(Anchor::parse(Some("whatever")), Anchor::Ask);
         assert_eq!(Anchor::parse(None), Anchor::Ask);
+    }
+
+    #[test]
+    fn the_closest_call_is_weighed_by_what_the_budget_pays_not_by_a_few_cheap_shares() {
+        // A: YES offered at 18c, but only 0.19 shares of it, then at 60c; Polymarket asks 24c.
+        let dust = Book::new(vec![], vec![lv(0.18, 0.19), lv(0.60, 1000.0)]);
+        // B: YES offered at 30c, plenty of it; Polymarket asks 33c.
+        let deep = Book::new(vec![], vec![lv(0.30, 1000.0)]);
+        let priced = |book: &Book, poly: Top| {
+            quote(
+                Outcome::First,
+                book,
+                PREDICT,
+                &poly,
+                Anchor::Ask,
+                Some(100.0),
+                0.0,
+            )
+            .unwrap()
+        };
+        let (a, b) = (
+            priced(&dust, top(0.23, 0.24)),
+            priced(&deep, top(0.32, 0.33)),
+        );
+        // At the best offer A looks the closer of the two...
+        let (a_best, b_best) = (0.24 - a.best_unit, 0.33 - b.best_unit);
+        assert!(a_best > b_best);
+        // ...but $100 pays nearly 60c a share for it.
+        assert!(a.discount < 0.0 && b.discount > 0.0);
+        for order in [
+            [("a", &a, a_best), ("b", &b, b_best)],
+            [("b", &b, b_best), ("a", &a, a_best)],
+        ] {
+            let mut nearest = Nearest::default();
+            for (name, q, at_best) in order {
+                if nearest.may_beat(at_best) {
+                    nearest.offer(name, q.discount);
+                }
+            }
+            assert_eq!(nearest.into_inner(), Some("b"));
+        }
+        // With B the closest call, a book whose best offer does no better is not walked.
+        let mut nearest = Nearest::default();
+        nearest.offer("b", b.discount);
+        assert!(!nearest.may_beat(b.discount));
+        assert!(nearest.may_beat(a_best));
     }
 }

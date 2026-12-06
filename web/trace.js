@@ -2,7 +2,7 @@
 // the scanner had an opportunity on record there at the time.
 
 import { $, h, cents, signedCents, usd, count, dateTime, clock } from "./util.js";
-import { VENUES, venueKey, titleOf, otherTitleOf, isTranslated, language } from "./labels.js";
+import { VENUES, venueKey, titleOf, otherTitleOf, isTranslated, language, predictUrl } from "./labels.js";
 
 /** Markets listed at a time; more come on request. */
 const PAGE = 100;
@@ -11,7 +11,7 @@ const FILLS_SHOWN = 60;
 
 const VERDICTS = {
   recorded: { glyph: "✓", label: "当时有记录", hint: "成交前后（对照窗口内）我们记录到了这个市场扣费后仍有价差" },
-  missed: { glyph: "✗", label: "没记录到", hint: "那时扫描在运行，但没有记录到这个市场有价差" },
+  missed: { glyph: "✗", label: "没记录到", hint: "那时扫描在运行，但没有记录到这个市场两边对冲扣费后有价差（只在 Predict 单边买入的折价不记录）" },
   no_data: { glyph: "—", label: "那时没在扫描", hint: "成交时服务没在运行，或者早于记录开始的时间" },
   untracked: { glyph: "·", label: "不在扫描范围", hint: "只在一个平台上有的市场，没有可比的另一边" },
 };
@@ -194,6 +194,7 @@ function renderResult(body) {
     null,
     h("ul", { class: "trace-venues" }, venues),
     body.addresses.length === 1 ? h("p", { class: "muted small" }, "套利通常两边用不同的钱包：把对方在另一个平台的地址也填上，就能看到两条腿。") : null,
+    h("p", { class: "muted small" }, "我们只记录两边对冲的吃单套利机会：只在 Predict 单边买入的成交，即使当时比 Polymarket 便宜，也会显示「没记录到」。"),
   );
 
   const tiles = h(
@@ -317,6 +318,7 @@ function marksOf(m) {
       at: f.at / 1000,
       price: f.first ? f.price : 1 - f.price,
       venue: f.venue,
+      address: f.address,
       title: `${dateTime(f.at / 1000)} ${VENUES[f.venue]} ${f.side === "buy" ? "买" : "卖"} ${names[f.first ? 0 : 1]} ${cents(f.price, 3)} × ${count(f.shares, 1)} 份`,
     }));
 }
@@ -449,7 +451,7 @@ function detail(m, body) {
     m.kind === "pair" && m.market_id != null
       ? h("button", { type: "button", class: "btn", onclick: () => ctx.openDrawer(m.market_id, "pair", titleOf(m), marksOf(m)) }, "打开市场详情（价格图上标出成交）")
       : null,
-    m.predict_url ? h("a", { class: "venue-link", href: m.predict_url, target: "_blank", rel: "noopener noreferrer" }, venueKey("predict"), "在 Predict 打开 ↗") : null,
+    m.predict_url ? h("a", { class: "venue-link", href: predictUrl(m.predict_url), target: "_blank", rel: "noopener noreferrer" }, venueKey("predict"), "在 Predict 打开 ↗") : null,
     m.poly_url ? h("a", { class: "venue-link", href: m.poly_url, target: "_blank", rel: "noopener noreferrer" }, venueKey("poly"), "在 Polymarket 打开 ↗") : null,
   );
   return [actions, fills, records];
@@ -462,12 +464,18 @@ function renderRecent() {
   const rows = recent.rows.map((r) => {
     const market = { title: r.question, title_zh: r.title_zh };
     const openIt = r.on_board ? () => ctx.openDrawer(r.market_id, "pair", titleOf(market)) : null;
+    const onKey = (event) => {
+      if (!openIt || (event.key !== "Enter" && event.key !== " ")) return;
+      event.preventDefault();
+      openIt();
+    };
     return h(
       "tr",
-      { tabindex: openIt ? 0 : null, onclick: openIt, class: openIt ? null : "static", title: openIt ? null : "这个市场已不在目录里" },
+      { tabindex: openIt ? 0 : null, onclick: openIt, onkeydown: openIt ? onKey : null, class: openIt ? null : "static", title: openIt ? null : "这个市场已不在目录里" },
       h("td", { class: "market" }, h("div", { class: "title", lang: isTranslated(market) ? "zh" : "en" }, titleOf(market)), r.resolving ? h("div", { class: "tags" }, h("span", { class: "tag warn" }, "⚑ 结算中")) : null),
       h("td", null, `${dateTime(r.first_seen / 1000)} – ${clock(r.last_seen / 1000)}`, h("span", { class: "cell-sub" }, r.scans > 1 ? `持续 ${lasting(r.last_seen - r.first_seen)}` : "只出现了一轮")),
-      h("td", { class: "left" }, directionText(r.dir, ["是", "否"])),
+      // In the market's own outcome names, as Predict gives them.
+      h("td", { class: "left" }, directionText(r.dir, outcomeNames(r))),
       h("td", null, signedCents(r.peak_net)),
       h("td", null, r.best_profit != null ? usd(r.best_profit) : "—", r.best_shares != null ? h("span", { class: "cell-sub" }, `${count(r.best_shares)} 份`) : null),
     );
@@ -509,7 +517,7 @@ function renderRecent() {
   return h(
     "section",
     { class: "card" },
-    h("div", { class: "card-head" }, h("h2", null, "最近 7 天记录到的机会"), h("p", { class: "sub" }, "输入地址之前，这里列出我们自己的记录：哪些市场在什么时候扣费后有价差，最多能锁定多少。"), dust),
+    h("div", { class: "card-head" }, h("h2", null, "最近 7 天记录到的机会"), h("p", { class: "sub" }, "输入地址之前，这里列出我们自己的记录：哪些市场在什么时候两边对冲、扣费后有价差，最多能锁定多少。只在 Predict 单边买入的折价不在记录里。"), dust),
     h("div", { class: "card-body" }, table),
   );
 }

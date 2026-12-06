@@ -803,6 +803,7 @@ impl<'a> Row<'a> {
             "predict_resolving": pair.predict_resolving,
             "poly_resolving": pair.poly_resolving,
             "fee_known": pair.predict_fee_known,
+            "yield_bearing": pair.yield_bearing,
             "match": pair.is_match(),
             "in_play": pair.in_play(now_secs),
             "by_index": !pair.aligned_by_name,
@@ -917,6 +918,12 @@ impl<'a> Kept<'a> {
     fn quote(&self, venue: Venue, id: u64, fresh: &Top, shares: f64) -> Top {
         self.depths
             .quote(venue, id, fresh, shares, self.now_ms, self.stale_after)
+    }
+
+    /// The average price of `shares` at once on one venue, by the book as best
+    /// known now. See [`Book::average_at`].
+    fn average(&self, venue: Venue, id: u64, fresh: &Top, shares: f64) -> Top {
+        self.book(venue, id, fresh).0.average_at(shares)
     }
 }
 
@@ -1104,6 +1111,28 @@ async fn pairs(State(ctx): State<Ctx>, Query(query): Query<PairsQuery>) -> Json<
         "rewarded": rows.iter().filter(|r| r.reward.is_some()).count(),
         "reward_rate": round(rows.iter().filter_map(|r| r.reward).map(|span| span.rate).sum(), 0),
         "hidden_matches": hidden_matches,
+        // For resting orders on Predict: how many leave room at today's best
+        // prices, the most room, and how much trades where they would rest. A book
+        // with one side empty prices a resting order against nothing anyone trades
+        // (a lone 99.9¢ ask), so only books quoted both ways on both venues count.
+        "makers": rows.iter().filter(|r| r.state.two_sided() && r.maker.is_some_and(|m| m > 0.0)).count(),
+        "best_maker": round_opt(
+            rows.iter()
+                .filter(|r| r.state.two_sided())
+                .filter_map(|r| r.maker)
+                .max_by(f64::total_cmp),
+            5
+        ),
+        "predict_volume": round(rows.iter().map(|r| r.pair.predict_volume24h).sum(), 0),
+        // For the gap between mid prices: the widest either way, and which way they lean.
+        "best_gap": round_opt(
+            rows.iter()
+                .filter_map(|r| r.gap)
+                .max_by(|a, b| a.abs().total_cmp(&b.abs())),
+            5
+        ),
+        "predict_above": rows.iter().filter(|r| r.gap.is_some_and(|g| g > 0.0)).count(),
+        "predict_below": rows.iter().filter(|r| r.gap.is_some_and(|g| g < 0.0)).count(),
     });
 
     // One point per tightly quoted pair for the gap chart: [id, Polymarket mid, gap, net edge].
@@ -1405,7 +1434,8 @@ struct BuysQuery {
     /// Keep pairs whose outcomes line up by their order alone (hidden by default):
     /// which outcome is which there is the guess of a machine.
     by_index: Option<String>,
-    /// Measure against Polymarket's prices for this many shares, past any dust.
+    /// Measure against Polymarket's average price for this many shares at once,
+    /// so that dust at the top of its book sets no reference.
     min_shares: Option<String>,
     lang: Option<String>,
 }
@@ -1551,6 +1581,13 @@ async fn buys(State(ctx): State<Ctx>, Query(query): Query<BuysQuery>) -> Json<Va
     let (searching, mut found) = (search.is_active(), 0);
     // What passes every other filter but is left out by default.
     let (mut hidden_matches, mut hidden_by_index) = (0, 0);
+    // Of the outcomes the least discount alone keeps off the list, the one that
+    // comes closest for the budget: what to point to when nothing is listed.
+    let mut nearest: buy::Nearest<BuyRow> = buy::Nearest::default();
+    let poly_of = |pair: &Pair, raw: &PairState| match (&kept, shares) {
+        (Some(kept), Some(shares)) => kept.average(Venue::Poly, pair.id, &raw.poly, shares),
+        _ => raw.poly,
+    };
     let mut rows: Vec<BuyRow> = Vec::new();
     for (pair, raw) in snapshot.catalog.pairs.iter().zip(&snapshot.states) {
         if searching {
@@ -1570,13 +1607,12 @@ async fn buys(State(ctx): State<Ctx>, Query(query): Query<BuysQuery>) -> Json<Va
         if !wanted {
             continue;
         }
-        let poly = match (&kept, shares) {
-            (Some(kept), Some(shares)) => kept.quote(Venue::Poly, pair.id, &raw.poly, shares),
-            _ => raw.poly,
-        };
+        let poly = poly_of(pair, raw);
         if !at_most(spread(&poly), max_poly_width) {
             continue;
         }
+        // Shown, if it qualifies, rather than counted among what is left out by default.
+        let visible = fixtures.keeps(pair, now_secs) && (show_by_index || pair.aligned_by_name);
         let fee = pair.predict_fee();
         let mut book: Option<(Book, Option<i64>)> = None;
         for &outcome in outcomes {
@@ -1588,7 +1624,10 @@ async fn buys(State(ctx): State<Ctx>, Query(query): Query<BuysQuery>) -> Json<Va
             ) else {
                 continue;
             };
-            if !enough(reference - fee.unit_cost(ask)) {
+            let at_best = reference - fee.unit_cost(ask);
+            // The closest call is only wanted while nothing is listed.
+            let may_be_nearest = visible && rows.is_empty() && nearest.may_beat(at_best);
+            if !enough(at_best) && !may_be_nearest {
                 continue;
             }
             let (predict, depth_at) = book.get_or_insert_with(|| match &kept {
@@ -1608,9 +1647,14 @@ async fn buys(State(ctx): State<Ctx>, Query(query): Query<BuysQuery>) -> Json<Va
                 days,
                 depth_at: *depth_at,
             };
+            if !enough(quote.discount) {
+                if may_be_nearest {
+                    nearest.offer(row, quote.discount);
+                }
+                continue;
+            }
             let avg = Some(quote.avg());
-            let kept_in = enough(quote.discount)
-                && at_least(row.apy(), min_apy)
+            let kept_in = at_least(row.apy(), min_apy)
                 && at_least(Some(quote.room.cost), min_room)
                 && at_least(avg, min_price)
                 && at_most(avg, max_price);
@@ -1673,6 +1717,11 @@ async fn buys(State(ctx): State<Ctx>, Query(query): Query<BuysQuery>) -> Json<Va
             .count(),
         false => 0,
     };
+    // Nothing listed: the closest call, priced for the budget like a row.
+    let nearest = nearest
+        .into_inner()
+        .filter(|_| rows.is_empty())
+        .map(|row| row.json(now_secs, translations.get(row.pair.id).map(Arc::as_ref)));
     drop(translations);
     drop(kept);
     let titles_pending = ctx.expect_titles(&query.lang, untranslated);
@@ -1693,6 +1742,7 @@ async fn buys(State(ctx): State<Ctx>, Query(query): Query<BuysQuery>) -> Json<Va
         "anchor": anchor,
         "min_discount": min_discount,
         "min_shares": shares,
+        "nearest": nearest,
         "summary": summary,
     }))
 }
@@ -1708,8 +1758,12 @@ fn levels_json(levels: &[Level]) -> Vec<Value> {
 /// A leg as a taker meets it, level by level: `[price, all-in cost of one share
 /// kept, shares kept]`. Fees taken in shares shrink the last figure.
 fn leg_json(asks: &[Level], fee: Fee) -> Vec<Value> {
+    ladder_json(&asks[..asks.len().min(BOOK_LEVELS)], fee)
+}
+
+/// [`leg_json`] for every level: a budget is walked down the whole book.
+fn ladder_json(asks: &[Level], fee: Fee) -> Vec<Value> {
     asks.iter()
-        .take(BOOK_LEVELS)
         .map(|l| {
             json!([
                 l.price,
@@ -1887,9 +1941,9 @@ fn buy_detail(
     let anchor = buy::Anchor::parse(query.anchor.as_deref());
     let budget = budget_of(&query.budget);
     let min_discount = number(&query.min_discount).unwrap_or(0.0);
-    // Polymarket's price to measure against: its top, or where the size the list
-    // quotes for can be had, as everywhere else.
-    let poly_top = shares.map_or_else(|| poly.top(), |shares| poly.top_at(shares));
+    // Polymarket's price to measure against: its top, or its average over the
+    // size the list quotes for, as in the list.
+    let poly_top = shares.map_or_else(|| poly.top(), |shares| poly.average_at(shares));
     let fee = pair.predict_fee();
     let outcomes: Vec<Value> = Outcome::BOTH
         .into_iter()
@@ -1905,7 +1959,7 @@ fn buy_detail(
             );
             json!({
                 "outcome": outcome,
-                "ladder": leg_json(&outcome.asks(predict), fee),
+                "ladder": ladder_json(&outcome.asks(predict), fee),
                 "poly": prices_json(&outcome.top(&poly_top)),
                 "quote": quote.map(|quote| quote_json(&quote, days)),
             })
@@ -2370,15 +2424,20 @@ async fn records(
             )
         })?;
     let catalog = ctx.app.catalog().unwrap_or_default();
-    let on_board: std::collections::HashSet<u64> = catalog.pairs.iter().map(|p| p.id).collect();
+    let on_board: HashMap<u64, &Pair> = catalog.pairs.iter().map(|p| (p.id, p)).collect();
     let rows: Vec<Value> = {
         let translations = ctx.app.translations();
         episodes
             .iter()
             .map(|e| {
                 let mut row = trace::episode_json(e);
-                row["title_zh"] = json!(translations.get(e.market_id).map(|t| &t.question));
-                row["on_board"] = json!(on_board.contains(&e.market_id));
+                let translated = translations.get(e.market_id);
+                row["title_zh"] = json!(translated.map(|t| &t.question));
+                // The outcomes' own names, for the market still listed: a team, a line.
+                let pair = on_board.get(&e.market_id);
+                row["on_board"] = json!(pair.is_some());
+                row["outcomes"] = json!(pair.map(|p| &p.predict_outcomes));
+                row["outcomes_zh"] = json!(translated.and_then(|t| t.outcomes.as_ref()));
                 row
             })
             .collect()

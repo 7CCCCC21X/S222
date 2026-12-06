@@ -238,6 +238,8 @@ main {
   margin: 0 auto;
   padding: 20px 24px 56px;
   display: grid;
+  /* Never wider than the window: what is wider scrolls inside its own box. */
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
 }
 
@@ -353,9 +355,12 @@ main {
 .tile .hint {
   color: var(--ink-2);
   font-size: 12px;
-  white-space: nowrap;
+  line-height: 1.4;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
   overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 /* ── filters ─────────────────────────────────────────── */
@@ -372,7 +377,29 @@ main {
   flex-wrap: wrap;
   align-items: center;
   gap: 4px 18px;
-  flex-basis: 100%;
+}
+
+/* The less used filters, folded away until asked for. */
+.filters.collapsed > [data-advanced] {
+  display: none;
+}
+
+.filter-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 16px;
+  margin-left: auto;
+}
+
+#f-more::after {
+  content: " ▾";
+  text-decoration: none;
+  display: inline-block;
+  margin-left: 2px;
+}
+
+#f-more[aria-expanded="true"]::after {
+  content: " ▴";
 }
 
 .seg {
@@ -416,6 +443,15 @@ main {
   font-size: 12.5px;
 }
 
+/* What a group of buttons switches, inside the group. */
+.seg-label {
+  align-self: center;
+  padding: 0 4px 0 7px;
+  color: var(--ink-2);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
 .field {
   display: inline-flex;
   align-items: center;
@@ -441,6 +477,15 @@ main {
   background: transparent;
   color: var(--ink);
   font-variant-numeric: tabular-nums;
+}
+
+/* Room for the presets' arrow as well as the figure. */
+.field input[list] {
+  width: 76px;
+}
+
+.nowrap {
+  white-space: nowrap;
 }
 
 .field input::placeholder {
@@ -823,8 +868,41 @@ table.pairs {
   }
 
   .pairs td.market {
-    min-width: 210px;
+    min-width: 200px;
+    max-width: 300px;
   }
+
+  .pairs td.left .cell-sub {
+    white-space: normal;
+    min-width: 9em;
+    max-width: 15em;
+  }
+}
+
+/* A row's own link to the venue, which does not open the drawer. */
+.row-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 20px;
+  padding: 0 4px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  color: var(--ink-2);
+  font-size: 12px;
+  line-height: 1;
+  text-decoration: none;
+}
+
+.row-link:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+/* A buy in one line: only where the table becomes a stack of cards. */
+.card-summary {
+  display: none;
 }
 
 .market .title[lang="zh"] {
@@ -1022,7 +1100,8 @@ body:not([data-mode="trace"]) #trace {
 
 .trace-venues {
   margin: 0;
-  padding-left: 18px;
+  padding-left: 0;
+  list-style: none;
   display: grid;
   gap: 2px;
   font-size: 13px;
@@ -1307,6 +1386,51 @@ body:not([data-mode="trace"]) #trace {
   background: var(--good-wash);
 }
 
+/* Short of the least discount asked for: a plain no, said with its numbers. */
+.verdict.short {
+  box-shadow: inset 4px 0 0 var(--axis);
+}
+
+/* Drawn from books too old to trust: nothing to act on until they are read again. */
+.verdict.stale {
+  box-shadow: inset 4px 0 0 var(--warning);
+  background: var(--surface);
+}
+
+.verdict .btn.small {
+  margin-left: auto;
+  flex: none;
+}
+
+.btn.small {
+  height: 26px;
+  margin-top: 0;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+/* When the books were read, and which outcome the prices are shown for. */
+.drawer-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.drawer-bar .freshness {
+  flex: 1 1 260px;
+}
+
+.drawer-bar .freshness .link-btn {
+  margin-left: 8px;
+  font-size: 12.5px;
+}
+
+.scroll-x {
+  overflow-x: auto;
+}
+
 .books {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -1367,6 +1491,11 @@ body:not([data-mode="trace"]) #trace {
   border-radius: 2px;
   opacity: 0.16;
   background: var(--ink-2);
+}
+
+.book td[colspan] {
+  text-align: center;
+  color: var(--ink-2);
 }
 
 .book tr.spread td {
@@ -1579,6 +1708,164 @@ body:not([data-mode="trace"]) #trace {
   .field.search {
     max-width: none;
     flex-basis: 100%;
+  }
+}
+
+/* Phones: the bar wraps, the views scroll sideways, and each row of the table is a card. */
+@media (max-width: 640px) {
+  .topbar {
+    position: static;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .brand h1 {
+    white-space: nowrap;
+  }
+
+  .topbar-right {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  #modes {
+    max-width: 100%;
+    overflow-x: auto;
+    scrollbar-width: thin;
+  }
+
+  .filter-actions {
+    margin-left: 0;
+  }
+
+  .kpis {
+    grid-template-columns: none;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(150px, 46%);
+    overflow-x: auto;
+    gap: 8px;
+  }
+
+  .tile {
+    padding: 10px 12px;
+  }
+
+  .tile .value {
+    font-size: 20px;
+  }
+
+  #table-card {
+    order: -1;
+  }
+
+  #notice,
+  .filters,
+  .kpis {
+    order: -2;
+  }
+
+  .table-scroll {
+    margin-top: 4px !important;
+  }
+
+  /* The list's table becomes a strip of sort buttons over a stack of cards. */
+  #pairs,
+  #pairs thead,
+  #pairs tbody {
+    display: block;
+    width: 100%;
+  }
+
+  #pairs thead tr {
+    display: flex;
+    gap: 6px;
+    overflow-x: auto;
+    padding: 0 14px 8px;
+  }
+
+  #pairs thead th {
+    position: static;
+    padding: 0;
+    border: 0;
+  }
+
+  #pairs thead th:not(:has(button)),
+  #pairs thead th .th-sub {
+    display: none;
+  }
+
+  #pairs thead th button {
+    height: 28px;
+    padding: 0 10px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    white-space: nowrap;
+  }
+
+  #pairs tbody tr {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(104px, 1fr));
+    gap: 8px 12px;
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--grid);
+  }
+
+  #pairs tbody tr.empty-row {
+    display: block;
+  }
+
+  #pairs tbody td {
+    display: block;
+    padding: 0;
+    border: 0;
+    text-align: left;
+    white-space: normal;
+    min-width: 0;
+  }
+
+  #pairs tbody tr.empty-row td {
+    padding: 32px 14px !important;
+  }
+
+  #pairs tbody td[data-label]::before {
+    content: attr(data-label);
+    display: block;
+    color: var(--ink-2);
+    font-size: 11px;
+  }
+
+  #pairs td.market,
+  #pairs td.left {
+    grid-column: 1 / -1;
+    max-width: none;
+    min-width: 0;
+  }
+
+  #pairs td.wide-only {
+    display: none;
+  }
+
+  .card-summary {
+    display: block;
+    margin-top: 6px;
+    font-size: 13px;
+    line-height: 1.5;
+  }
+
+  .table-foot {
+    flex-wrap: wrap;
+    padding: 12px 14px;
+  }
+
+  .drawer .seg {
+    flex-wrap: wrap;
+    max-width: 100%;
+  }
+
+  .drawer-head,
+  .drawer-body {
+    padding-left: 14px;
+    padding-right: 14px;
   }
 }
 

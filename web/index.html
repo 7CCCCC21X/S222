@@ -29,7 +29,8 @@
         <div id="status" class="status" data-state="loading" role="status" aria-live="polite">
           <span class="dot"></span><span id="status-text">连接中…</span>
         </div>
-        <div class="seg compact" role="group" aria-label="市场标题语言" id="lang" title="市场标题显示中文翻译还是英文原文">
+        <div class="seg compact" role="group" aria-label="市场标题语言" id="lang" title="只切换市场标题：显示中文翻译还是英文原文，页面其余文字不变">
+          <span class="seg-label" aria-hidden="true">标题</span>
           <button type="button" data-lang="zh" aria-pressed="true">中文</button>
           <button type="button" data-lang="en" aria-pressed="false">EN</button>
         </div>
@@ -45,7 +46,7 @@
     <main>
       <section id="notice" class="card notice" hidden></section>
 
-      <section class="filters" aria-label="筛选">
+      <section class="filters collapsed" aria-label="筛选">
         <div class="seg" role="group" aria-label="视图" id="modes">
           <button type="button" data-mode="taker" aria-pressed="true" title="两边同时吃单，买入 Yes + No 锁定差价">吃单套利</button>
           <button type="button" data-mode="buy" aria-pressed="false" title="同一个结果在 Predict 含手续费买入，比 Polymarket 上便宜：只买这一边，不对冲">单边买入</button>
@@ -93,8 +94,15 @@
         <label class="field" data-modes="taker" title="按深度吃单后可锁定的利润下限">
           利润 ≥ $<input id="f-min-profit" type="number" min="0" step="1" inputmode="decimal" placeholder="不限" />
         </label>
-        <label class="field" data-modes="buy" title="每个结果打算花多少钱：从 Predict 最便宜的卖单吃起，按盘口深度算出含手续费的均价。填 0 只看第一档">
-          预算 $<input id="f-budget" type="number" min="0" step="50" inputmode="decimal" placeholder="100" />
+        <label class="field" data-modes="buy" title="每个结果打算花多少钱：从 Predict 最便宜的卖单吃起，按盘口深度算出含手续费的均价。填 0 只看第一档；点输入框可以选常用金额">
+          预算 $<input id="f-budget" type="number" min="0" step="50" inputmode="decimal" placeholder="100" list="budget-presets" />
+          <datalist id="budget-presets">
+            <option value="0" label="只看第一档"></option>
+            <option value="100"></option>
+            <option value="300"></option>
+            <option value="500"></option>
+            <option value="1000"></option>
+          </datalist>
         </label>
         <label class="field" data-modes="buy" title="拿 Polymarket 上同一个结果的哪个价格来比：卖一 = 在 Polymarket 买要花多少；中间价 = 两边报价的中点；买一 = 在 Polymarket 立刻能卖多少，最严格">
           参考价
@@ -115,19 +123,19 @@
         <label class="field" data-modes="buy" title="含手续费后每份至少比参考价便宜多少。留空 = 只要更便宜就列出；填负数可以看「差一点就便宜」的市场">
           折价 ≥<input id="f-min-discount" type="number" step="0.5" inputmode="decimal" placeholder="0" />¢
         </label>
-        <label class="field" data-modes="taker buy" title="按到期日折算的年化收益下限">
+        <label data-advanced class="field" data-modes="taker buy" title="按到期日折算的年化收益下限">
           年化 ≥<input id="f-min-apy" type="number" min="0" step="1" inputmode="decimal" placeholder="不限" />%
         </label>
-        <label class="field" data-modes="buy" title="每一份的折价都不低于上面设定的前提下，Predict 盘口上最多能买多少钱">
+        <label data-advanced class="field" data-modes="buy" title="每一份的折价都不低于上面设定的前提下，Predict 盘口上最多能买多少钱">
           折价内可买 ≥ $<input id="f-min-room" type="number" min="0" step="50" inputmode="decimal" placeholder="不限" />
         </label>
-        <label class="field" data-modes="buy" title="Polymarket 买一卖一相差不超过多少。相差越大，它的价格越说明不了这个结果值多少">
+        <label data-advanced class="field" data-modes="buy" title="Polymarket 买一卖一相差不超过多少。相差越大，它的价格越说明不了这个结果值多少">
           Poly 价差 ≤<input id="f-poly-width" type="number" min="0" step="0.5" inputmode="decimal" placeholder="不限" />¢
         </label>
-        <label class="field" data-modes="buy" title="Predict 含手续费均价的范围，比如去掉 5¢ 以下的冷门结果或 95¢ 以上的几乎确定的结果">
+        <label data-advanced class="field" data-modes="buy" title="Predict 含手续费均价的范围，比如去掉 5¢ 以下的冷门结果或 95¢ 以上的几乎确定的结果">
           价格<input id="f-min-price" type="number" min="0" max="100" step="1" inputmode="decimal" placeholder="0" aria-label="均价下限" />–<input id="f-max-price" type="number" min="0" max="100" step="1" inputmode="decimal" placeholder="100" aria-label="均价上限" />¢
         </label>
-        <label class="field" data-modes="buy" title="Polymarket 近 24 小时成交额下限：成交越活跃，它的价格越可信">
+        <label data-advanced class="field" data-modes="buy" title="Polymarket 近 24 小时成交额下限：成交越活跃，它的价格越可信">
           Poly 24h ≥ $<input id="f-min-poly-volume" type="number" min="0" step="1000" inputmode="decimal" placeholder="不限" />
         </label>
         <label class="field" data-modes="maker" title="按 Predict 现最优价挂单、成交后对冲，每份至少赚多少">
@@ -139,19 +147,19 @@
         <label class="field" data-modes="solo" title="Predict 盘口的买卖价差上限">
           买卖价差 ≤<input id="f-solo-width" type="number" min="0" step="1" inputmode="decimal" placeholder="不限" />¢
         </label>
-        <label class="field" data-modes="maker gap solo" title="Predict 近 24 小时成交额下限">
+        <label data-advanced class="field" data-modes="maker gap solo" title="Predict 近 24 小时成交额下限">
           Predict 24h ≥ $<input id="f-min-volume" type="number" min="0" step="100" inputmode="decimal" placeholder="不限" />
         </label>
-        <label class="field" data-modes="maker gap" title="Polymarket 流动性下限">
+        <label data-advanced class="field" data-modes="maker gap" title="Polymarket 流动性下限">
           Polymarket 流动性 ≥ $<input id="f-min-liquidity" type="number" min="0" step="1000" inputmode="decimal" placeholder="不限" />
         </label>
-        <label class="field" data-modes="taker maker gap solo" title="Predict 积分（PP）每小时发放量的下限。只算奖励期正在进行的市场，积分由符合条件的挂单分享">
+        <label data-advanced class="field" data-modes="taker maker gap solo" title="Predict 积分（PP）每小时发放量的下限。只算奖励期正在进行的市场，积分由符合条件的挂单分享">
           积分 ≥<input id="f-min-reward" type="number" min="0" step="10" inputmode="decimal" placeholder="不限" />PP/时
         </label>
-        <label class="field" id="f-min-shares-field" title="按一次至少成交这么多份的价格来报价：比它小的零碎挂单（灰尘单）不再决定买卖价、价差和套利。单边买入里用来决定 Polymarket 的参考价">
+        <label data-advanced class="field" id="f-min-shares-field" title="按一次至少成交这么多份的价格来报价：比它小的零碎挂单（灰尘单）不再决定买卖价、价差和套利。单边买入里用来决定 Polymarket 的参考价">
           份额 ≥<input id="f-min-shares" type="number" min="0" step="50" inputmode="decimal" placeholder="不限" />份
         </label>
-        <div class="toggles">
+        <div class="toggles" data-advanced>
           <label class="check" data-modes="taker maker gap" title="只保留盘口价扣费后仍有正价差的市场">
             <input id="f-crossed" type="checkbox" />只看可套利
           </label>
@@ -170,6 +178,9 @@
           <label class="check" data-modes="buy" title="两边结果名称写法不同、只能按顺序对应的市场默认隐藏：方向一旦对错，单边买入就买反了">
             <input id="f-by-index" type="checkbox" />包含按顺序对齐的市场
           </label>
+        </div>
+        <div class="filter-actions">
+          <button type="button" class="link-btn" id="f-more" aria-expanded="false" title="年化、成交额、份额、积分等不常用的筛选条件">更多筛选</button>
           <button type="button" class="link-btn" id="f-reset">重置筛选</button>
         </div>
       </section>
@@ -273,7 +284,8 @@
           <ul>
             <li>按预算吃单：从 Predict 最便宜的卖单开始逐档往上吃，直到花完预算，得到到手份数和含费均价；盘口不够预算时只能买到盘口里有的。买 No 的价格 = 1 − Yes 的买价。</li>
             <li>折价 = 参考价 − 含费均价；折价率 = 折价 ÷ 含费均价，相当于「如果 Polymarket 的价格是对的」时的预期收益，年化按 Polymarket 标注的到期日折算。</li>
-            <li>折价内可买：每一份折价都不低于设定值时，最多能买多少钱。</li>
+            <li>折价内可买：每一份折价都不低于设定值时，最多能买多少钱；还没读到完整盘口的市场只按第一档算，标「≥」。</li>
+            <li>列表为空时，会写出按预算折价最接近门槛的那个结果，以及它差多少。</li>
             <li>Polymarket 买卖价差越宽，它的价格越说明不了这个结果值多少，所以有「Poly 价差 ≤」可调（默认 3¢）。结果名称只能按顺序对应的市场默认隐藏，免得买反方向。</li>
             <li>这不是套利：没有对冲，结果不成立就亏掉本金。第一档行情每 15 秒更新；按预算往深处吃的那部分盘口由后台定期读取，表格里写了读取时间。点开一行会读取两边最新盘口，并可以换预算、换参考价重新试算。</li>
           </ul>
@@ -287,10 +299,10 @@
             <b>Predict 独立市场：</b>Predict 上开放、但没有标注 Polymarket 对应市场的问题，没有可比的另一边，只列出它自己的盘口、成交额和挂单积分。其中 5 分钟 / 15 分钟一期的涨跌轮次数量很多，默认不显示。
           </p>
           <p>
-            <b>地址回溯：</b>在「地址回溯」里粘贴一个钱包地址（或 Predict、Polymarket 的个人主页网址），会列出它最近在两边成交过的市场，并逐笔对照我们当时的记录：成交前后（对照窗口内）记录到这个市场扣费后有价差就是「当时有记录」，扫描在运行但没记录到是「没记录到」，那时服务没在运行或早于记录开始是「那时没在扫描」。只在一个平台上的市场不在扫描范围。卖出一种结果等价于买入另一种，所以卖出也按对应的方向对照。我们的记录只有挂了 Volume 才会长期保存，否则重启就清空。
+            <b>地址回溯：</b>在「地址回溯」里粘贴一个钱包地址（或 Predict、Polymarket 的个人主页网址），会列出它最近在两边成交过的市场，并逐笔对照我们当时的记录：成交前后（对照窗口内）记录到这个市场扣费后有价差就是「当时有记录」，扫描在运行但没记录到是「没记录到」，那时服务没在运行或早于记录开始是「那时没在扫描」。我们只记录两边对冲的吃单套利：只在 Predict 单边买入的成交，即使当时比 Polymarket 便宜，也会是「没记录到」。只在一个平台上的市场不在扫描范围。卖出一种结果等价于买入另一种，所以卖出也按对应的方向对照。我们的记录只有挂了 Volume 才会长期保存，否则重启就清空。
           </p>
           <p>
-            <b>按份额报价（过滤灰尘单）：</b>盘口第一档常常只挂着几份，这样的价格谁也成交不了多少，却会让价差和套利看起来存在。在「份额 ≥」里填一个数 N，所有报价都改成「一次至少能成交 N 份的那个价格」：从第一档往下累计，挂单量加到 N 份的那一档才算数，前面不够量的零碎挂单被跳过（被跳过的第一档写在报价下面）。净价差、中间价差、挂单保本价都按这个价格重算；套利还要求能锁定的份数不少于 N。哪一边的盘口凑不够 N 份，那一边就没有报价。完整盘口由后台定期读取：长期市场约每分钟一次，比赛盘和涨跌轮次几分钟一次，所以这些报价比第一档行情稍旧；有正价差的市场每轮都会读最新盘口。积分是否计分仍按盘口实际的第一档判断。
+            <b>按份额报价（过滤灰尘单）：</b>盘口第一档常常只挂着几份，这样的价格谁也成交不了多少，却会让价差和套利看起来存在。在「份额 ≥」里填一个数 N，所有报价都改成「一次至少能成交 N 份的那个价格」：从第一档往下累计，挂单量加到 N 份的那一档才算数，前面不够量的零碎挂单被跳过（被跳过的第一档写在报价下面）。净价差、中间价差、挂单保本价都按这个价格重算；套利还要求能锁定的份数不少于 N。单边买入里，Polymarket 的参考价改成一次买卖 N 份的平均价（每一档按吃到的份数加权）。哪一边的盘口凑不够 N 份，那一边就没有报价。完整盘口由后台定期读取：长期市场约每分钟一次，比赛盘和涨跌轮次几分钟一次，所以这些报价比第一档行情稍旧；有正价差的市场每轮都会读最新盘口。积分是否计分仍按盘口实际的第一档判断。
           </p>
           <p>
             <b>Predict 积分：</b>「积分已激活」指 Predict 给这个市场开的奖励期正在进行，每小时发放固定数量的积分（PP），由符合条件的挂单分享。计分有两个门槛：买一卖一相差不能超过价差上限（多数市场是 6¢），单笔挂单不少于最低份数（多数是 100 份）；价差超过上限时这个市场暂停计分，列表里会标出来。每个视图都有「积分 PP/时」一列，点表头可以按它排序；已经排好的下一期（比如比赛盘开赛后升高的那一期）会写在下面一行。奖励期的起止和门槛都读自 Predict 的接口，随目录每 15 分钟更新一次，比赛改期时可能晚这么久才跟上。

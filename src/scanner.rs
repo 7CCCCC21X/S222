@@ -518,10 +518,12 @@ fn crossing_pairs(states: &[PairState], limit: usize) -> (Vec<usize>, usize) {
 }
 
 /// Indices of the pairs not among `crossing` where one outcome costs less on
-/// Predict, fee included, than Polymarket's mid price for it: at most `limit` of
-/// them, cheapest first. Only pairs the outright-buy list shows by default count:
-/// none whose resolution is under way, whose outcomes line up by order alone, or
-/// whose fee is not known.
+/// Predict, fee included, than Polymarket's ask for it: at most `limit` of them,
+/// cheapest first. Only pairs the outright-buy list shows by default count: no
+/// single fixtures, none whose resolution is under way, whose outcomes line up by
+/// order alone or whose fee is not known, and none whose Polymarket spread is too
+/// wide for its prices to go by (where a mid of 5c and 95c would look like a
+/// bargain at 40c).
 fn cheap_pairs(
     pairs: &[Pair],
     states: &[PairState],
@@ -533,11 +535,18 @@ fn cheap_pairs(
         .iter()
         .zip(states)
         .enumerate()
-        .filter(|(i, (pair, _))| {
+        .filter(|(i, (pair, state))| {
+            let poly_width = state
+                .poly
+                .ask
+                .zip(state.poly.bid)
+                .map(|(ask, bid)| ask - bid);
             !crossing.contains(i)
+                && !pair.is_match()
                 && !pair.resolving
                 && pair.aligned_by_name
                 && pair.predict_fee_known
+                && poly_width.is_some_and(|width| width <= buy::LISTED_POLY_WIDTH + 1e-9)
         })
         .filter_map(|(i, (pair, state))| Some((i, buy::top_discount(pair, state)?)))
         .filter(|(_, discount)| *discount > 0.0)
@@ -597,5 +606,74 @@ fn record_history(app: &App, snapshot: &Snapshot) {
         for (_, id) in by_age.iter().take(history.pairs.len() - HISTORY_MAX_PAIRS) {
             history.pairs.remove(id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::polymarket::GammaMarket;
+    use crate::predict::Market;
+
+    /// A plain pair at Predict's 2% fee, or a single fixture when given a kick-off.
+    fn pair(id: u64, kick_off: Option<&str>) -> Pair {
+        let market: Market = serde_json::from_value(serde_json::json!({
+            "id": id, "question": format!("Question {id}?"), "title": format!("Question {id}?"),
+            "status": "REGISTERED", "tradingStatus": "OPEN", "feeRateBps": 200,
+            "categorySlug": format!("q{id}"), "marketVariant": "DEFAULT",
+            "outcomes": [{"name": "Yes", "indexSet": 1}, {"name": "No", "indexSet": 2}],
+            "polymarketConditionIds": [format!("0x{id}")]
+        }))
+        .unwrap();
+        let mut twin = serde_json::json!({
+            "conditionId": format!("0x{id}"), "question": format!("Question {id}?"), "slug": format!("q{id}"),
+            "outcomes": "[\"Yes\",\"No\"]", "clobTokenIds": "[\"1\",\"2\"]", "endDate": "2030-01-01T00:00:00Z"
+        });
+        if let Some(start) = kick_off {
+            twin["gameStartTime"] = start.into();
+        }
+        let twin: GammaMarket = serde_json::from_value(twin).unwrap();
+        Pair::build(&market, &twin, 1_798_761_600).unwrap()
+    }
+
+    fn top(bid: f64, ask: f64) -> Top {
+        Top {
+            bid: Some(bid),
+            ask: Some(ask),
+            ..Top::default()
+        }
+    }
+
+    #[test]
+    fn the_books_read_for_buying_outright_are_those_the_list_shows_by_default() {
+        let pairs = vec![
+            pair(1, None),
+            pair(2, Some("2020-01-01 15:00:00+00")),
+            pair(3, None),
+            pair(4, None),
+            pair(5, None),
+        ];
+        // Predict offers YES at 40c everywhere, 40.8c a share kept after its fee.
+        let polys = [
+            // Polymarket offers it at 45c: 4.2c cheaper on Predict.
+            top(0.44, 0.45),
+            // Cheaper still, but a fixture, which the list hides by default.
+            top(0.49, 0.50),
+            // A mid of 50c would make 40c look a bargain; a 90c spread says nothing.
+            top(0.05, 0.95),
+            // Offered at 48c there: the cheapest that counts.
+            top(0.46, 0.48),
+            // No cheaper on Predict.
+            top(0.39, 0.40),
+        ];
+        let states: Vec<PairState> = pairs
+            .iter()
+            .zip(polys)
+            .map(|(pair, poly)| PairState::from_tops(pair, top(0.38, 0.40), poly))
+            .collect();
+        assert_eq!(cheap_pairs(&pairs, &states, &[], 10), vec![3, 0]);
+        // Crossing pairs have their books read anyway; and the limit holds.
+        assert_eq!(cheap_pairs(&pairs, &states, &[3], 10), vec![0]);
+        assert_eq!(cheap_pairs(&pairs, &states, &[], 1), vec![3]);
     }
 }

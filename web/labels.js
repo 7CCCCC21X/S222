@@ -71,7 +71,12 @@ export function outcomesOf(row, venue = "predict") {
  */
 export function venueUrl(market, venue) {
   const url = market[venue].url;
-  if (venue !== "predict" || current !== "zh") return url;
+  return venue === "predict" ? predictUrl(url) : url;
+}
+
+/** A Predict page in the reader's language: its Chinese edition while titles are shown in Chinese. */
+export function predictUrl(url) {
+  if (!url || current !== "zh") return url;
   return url.replace("//predict.fun/market/", "//predict.fun/zh-cn/market/");
 }
 
@@ -142,6 +147,8 @@ export function tagsOf(row, { points = true } = {}) {
   if (row.resolving) tags.push(tag("⚑ 结算中", resolvingNote(row), true));
   if (row.by_index) tags.push(tag("按顺序对齐", "两边的结果名称写法不同，按顺序对应。下单前请自行核对方向", true));
   if (row.fee_known === false) tags.push(tag("费率未知", "Predict 没有给出这个市场的吃单费率，按 2% 估算", true));
+  // Nearly every Predict market earns yield on what is locked in it: the exceptions are what is worth a tag.
+  if (row.yield_bearing === false) tags.push(tag("不生息", "Predict 多数市场锁仓的资金会生息，这个市场不生息：持有到结算期间没有这部分收益"));
   return tags;
 }
 

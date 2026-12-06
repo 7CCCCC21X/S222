@@ -1258,10 +1258,11 @@ async fn outcomes_cheaper_on_predict_are_listed_for_buying_outright() {
         0.36 - avg,
         1e-5,
     );
-    // Polymarket's prices for a size: 250 shares can only be sold down to 34c there.
+    // Polymarket's prices for a size are averages: 250 shares sold there fetch
+    // 35.2c each, 150 at 36c and 100 at 34c (the last of them going for 34c).
     close(
         &buys("anchor=bid&min_shares=250").await["rows"][0]["quote"]["reference"],
-        0.34,
+        0.352,
         1e-9,
     );
     assert_eq!(buys("outcome=second").await["total"], 0);
@@ -1269,7 +1270,17 @@ async fn outcomes_cheaper_on_predict_are_listed_for_buying_outright() {
 
     // A least discount of 4c rules out the $100 buy but not the best offer alone,
     // and only the shares at 32c are that far under 37c.
-    assert_eq!(buys("min_discount=0.04").await["total"], 0);
+    let none = buys("min_discount=0.04").await;
+    assert_eq!(none["total"], 0);
+    // With nothing listed, the closest call is named: the best offer clears 4c,
+    // the $100 average does not.
+    let nearest = &none["nearest"];
+    assert_eq!(
+        (nearest["id"].as_u64(), nearest["outcome"].as_str()),
+        (Some(1), Some("first"))
+    );
+    close(&nearest["quote"]["discount"], 0.37 - avg, 1e-5);
+    assert_eq!(plain["nearest"], Value::Null);
     let deep = buys("min_discount=0.04&budget=0").await;
     close(&deep["rows"][0]["quote"]["room"]["cost"], 64.0, 0.01);
     // Below zero to see what nearly pays: the second pair, a fixture, both ways.
@@ -1294,6 +1305,16 @@ async fn outcomes_cheaper_on_predict_are_listed_for_buying_outright() {
         2
     );
     assert_eq!(buys("min_discount=-0.02&outcome=second").await["total"], 1);
+
+    // The maker and gap views have figures of their own.
+    let (_, board) = get_json(&format!("{api}/api/pairs")).await;
+    let figures = &board["summary"];
+    let matching = figures["matching"].as_u64().unwrap();
+    let leaning =
+        figures["predict_above"].as_u64().unwrap() + figures["predict_below"].as_u64().unwrap();
+    assert!(matching > 0 && leaning <= matching);
+    assert!(figures["best_gap"].is_f64() && figures["predict_volume"].is_f64());
+    assert!(figures["makers"].as_u64().unwrap() <= matching);
 
     // The other bounds.
     assert_eq!(buys("max_poly_width=0.005").await["total"], 0);
@@ -1350,6 +1371,9 @@ async fn outcomes_cheaper_on_predict_are_listed_for_buying_outright() {
         (no["outcome"].as_str(), no["poly"]["ask"].as_f64()),
         (Some("second"), Some(0.64))
     );
+    // For a size, the same average as the list goes by.
+    let (_, sized) = get_json(&format!("{api}/api/pairs/1?min_shares=250&anchor=bid")).await;
+    close(&sized["buy"]["outcomes"][0]["poly"]["bid"], 0.352, 1e-9);
     assert!(no["quote"]["discount"].as_f64().unwrap() < 0.0);
     // When the books were read, for the page to say how old its prices are.
     assert!(detail["at"].as_i64().unwrap() <= detail["now"].as_i64().unwrap());

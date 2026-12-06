@@ -29,6 +29,15 @@ export function svg(tag, attrs, ...children) {
   return build(document.createElementNS(SVG_NS, tag), attrs, children);
 }
 
+/**
+ * Replaces what an element holds, taking children as `h` does: nested arrays are
+ * flattened, and null or false leave nothing (where `replaceChildren` would write "null").
+ */
+export function fill(el, ...children) {
+  el.replaceChildren();
+  return build(el, null, children);
+}
+
 export const $ = (selector, root = document) => root.querySelector(selector);
 
 /** Drops trailing zeros after a decimal point: "98.40" -> "98.4", "50.00" -> "50". */

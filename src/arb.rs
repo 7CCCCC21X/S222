@@ -85,6 +85,26 @@ impl Book {
         }
     }
 
+    /// The average price of trading `shares` at once on each side, from the best
+    /// level down: what that many shares cost a share to buy, or fetch a share
+    /// sold. Where [`Book::top_at`] gives the price of the last level reached,
+    /// this weighs every level by what is taken from it, so 99 shares at 67c and
+    /// one at 75c average 67.08c rather than 75c. A side that never holds that
+    /// many shares has no price.
+    pub fn average_at(&self, shares: f64) -> Top {
+        // No size asked for is the plain top of the book, as with `top_at`.
+        if shares <= EPS {
+            return self.top();
+        }
+        let (bid, ask) = (average(&self.bids, shares), average(&self.asks, shares));
+        Top {
+            bid,
+            bid_size: bid.map(|_| shares),
+            ask,
+            ask_size: ask.map(|_| shares),
+        }
+    }
+
     /// The same book with at most `levels` levels a side, in no more memory
     /// than those take: thousands of these are kept between scans.
     pub fn shortened(mut self, levels: usize) -> Book {
@@ -107,6 +127,21 @@ fn reach(levels: &[Level], shares: f64) -> Option<Level> {
             size: resting,
         })
     })
+}
+
+/// The average price of the first `shares` shares of `levels`, best first, or
+/// `None` where they hold fewer.
+fn average(levels: &[Level], shares: f64) -> Option<f64> {
+    let (mut left, mut paid) = (shares, 0.0);
+    for level in levels {
+        let take = level.size.min(left);
+        paid += take * level.price;
+        left -= take;
+        if left <= EPS {
+            return Some(paid / shares);
+        }
+    }
+    None
 }
 
 /// `1 - price`, rounded so that binary floating point does not leak into prices
@@ -616,6 +651,30 @@ mod tests {
         // Shortening keeps the best levels of each side.
         let short = book.shortened(1);
         assert_eq!((short.bids.len(), short.asks[0].price), (1, 0.042));
+    }
+
+    #[test]
+    fn an_average_for_a_size_weighs_each_level_by_what_is_taken() {
+        // 99 shares offered at 67c, then 75c: a hundred cost 67.08c a share on
+        // average, though the hundredth is at 75c.
+        let book = Book::new(
+            vec![lv(0.66, 50.0), lv(0.60, 50.0)],
+            vec![lv(0.67, 99.0), lv(0.75, 400.0)],
+        );
+        let at = book.average_at(100.0);
+        close(at.ask.unwrap(), 0.6708);
+        assert_eq!(book.top_at(100.0).ask, Some(0.75));
+        // Selling a hundred fetches 63c a share: half at 66c, half at 60c.
+        close(at.bid.unwrap(), 0.63);
+        assert_eq!((at.bid_size, at.ask_size), (Some(100.0), Some(100.0)));
+        // Within the first level the average is that level's price.
+        assert_eq!(book.average_at(10.0).ask, Some(0.67));
+        assert_eq!(book.average_at(0.0), book.top());
+        // A side that never holds that many shares has no price for them.
+        let deep = book.average_at(200.0);
+        assert_eq!(deep.bid, None);
+        close(deep.ask.unwrap(), (99.0 * 0.67 + 101.0 * 0.75) / 200.0);
+        assert_eq!(Book::default().average_at(1.0).ask, None);
     }
 
     #[test]
