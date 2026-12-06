@@ -234,7 +234,7 @@ export class GapChart {
  * update({
  *   height, series: [{ name, color, points: [[x, y]], area, endLabel }],
  *   xDomain, yDomain, xTicks, xFormat, yFormat, yTickCount,
- *   rects: [{ x0, x1, y0, y1, fill, opacity }], markers: [{ x, y, color }],
+ *   rects: [{ x0, x1, y0, y1, fill, opacity }], markers: [{ x, y, color, className, title }],
  *   readout: (x) => ({ x, title, rows: [{ name, color, value, y }] }),
  *   emptyText,
  * })
@@ -270,7 +270,10 @@ export class SeriesChart {
     const labelled = o.series.filter((s) => s.endLabel);
     const plot = { left: o.marginLeft ?? 46, right: width - (labelled.length ? 84 : 14), top: 12, bottom: height - 26 };
     const [x0, x1] = o.xDomain ?? [Math.min(...all.map((p) => p[0])), Math.max(...all.map((p) => p[0]))];
-    let [y0, y1] = o.yDomain ?? [Math.min(...all.map((p) => p[1])), Math.max(...all.map((p) => p[1]))];
+    // Markers inside the window widen the range too, so that none falls off the plot.
+    const shown = (o.markers ?? []).filter((m) => m.x >= x0 && m.x <= x1).map((m) => [m.x, m.y]);
+    const ranged = all.concat(shown);
+    let [y0, y1] = o.yDomain ?? [Math.min(...ranged.map((p) => p[1])), Math.max(...ranged.map((p) => p[1]))];
     if (!o.yDomain) {
       // Breathing room, and a visible band when every value is the same.
       const padding = (y1 - y0) * 0.12 || Math.max(Math.abs(y1) * 0.05, 0.002);
@@ -339,7 +342,7 @@ export class SeriesChart {
     }
     for (const m of o.markers ?? []) {
       if (m.x < x0 || m.x > x1) continue;
-      root.append(svg("circle", { class: "end-dot", cx: px(m.x), cy: py(m.y), r: 4.5, fill: m.color }));
+      root.append(svg("circle", { class: m.className ?? "end-dot", cx: px(m.x), cy: py(m.y), r: 4.5, fill: m.color }, m.title ? svg("title", null, m.title) : null));
     }
 
     // Hover layer: the crosshair finds the x; the readout lists every series there.

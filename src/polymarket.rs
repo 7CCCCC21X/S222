@@ -10,6 +10,7 @@ use serde::Deserialize;
 use crate::arb::{Book, Level, Top};
 use crate::config::Config;
 use crate::http::{ApiError, Lenient, fetch_json, flexible_number, nullable};
+use crate::trace::{Fetched, Fill, Side, Venue as TraceVenue};
 
 const VENUE: &str = "Polymarket";
 /// Most condition ids one Gamma request can carry before its URL is refused as too long.
@@ -23,6 +24,75 @@ pub struct PolyClient {
     http: reqwest::Client,
     gamma: String,
     clob: String,
+    /// The Data API, which serves a wallet's trades.
+    data: String,
+}
+
+/// A page of `GET /v2/trades` on the Data API.
+#[derive(Deserialize)]
+struct TradesPage {
+    data: Lenient<RawTrade>,
+    pagination: Option<TradesPagination>,
+}
+
+#[derive(Deserialize)]
+struct TradesPagination {
+    #[serde(default, deserialize_with = "nullable")]
+    next_cursor: String,
+    #[serde(default, deserialize_with = "nullable")]
+    has_more: bool,
+}
+
+/// One fill of a wallet, from its own side.
+#[derive(Deserialize)]
+struct RawTrade {
+    /// `BUY` or `SELL`.
+    #[serde(default, deserialize_with = "nullable")]
+    side: String,
+    #[serde(default, deserialize_with = "nullable")]
+    token_id: String,
+    #[serde(default, deserialize_with = "nullable")]
+    condition_id: String,
+    #[serde(default, deserialize_with = "flexible_number")]
+    size: Option<f64>,
+    #[serde(default, deserialize_with = "flexible_number")]
+    price: Option<f64>,
+    /// Block time, unix seconds.
+    #[serde(default, deserialize_with = "nullable")]
+    timestamp: i64,
+    #[serde(default, deserialize_with = "nullable")]
+    title: String,
+    #[serde(default, deserialize_with = "nullable")]
+    outcome: String,
+    #[serde(default, deserialize_with = "nullable")]
+    transaction_hash: String,
+}
+
+impl RawTrade {
+    fn into_fill(self, address: &str) -> Option<Fill> {
+        let side = match self.side.to_ascii_uppercase().as_str() {
+            "BUY" => Side::Buy,
+            "SELL" => Side::Sell,
+            _ => return None,
+        };
+        Some(Fill {
+            venue: TraceVenue::Poly,
+            address: address.to_lowercase(),
+            at: self.timestamp * 1000,
+            market_id: None,
+            condition_id: Some(self.condition_id.to_lowercase()).filter(|c| !c.is_empty()),
+            linked: true,
+            title: self.title,
+            outcome: self.outcome,
+            first_outcome: None,
+            token: Some(self.token_id).filter(|t| !t.is_empty()),
+            side,
+            role: None,
+            price: self.price?,
+            shares: self.size?,
+            tx: self.transaction_hash,
+        })
+    }
 }
 
 /// A market as listed by the Gamma API, reduced to the fields used here.
@@ -208,7 +278,52 @@ impl PolyClient {
             http: crate::http::client(),
             gamma: cfg.gamma_base.trim_end_matches('/').to_string(),
             clob: cfg.clob_base.trim_end_matches('/').to_string(),
+            data: cfg.poly_data_base.trim_end_matches('/').to_string(),
         }
+    }
+
+    /// What `user` traded since `from_ms`, newest first, as maker or taker, at
+    /// most `max_pages` pages of 1,000 fills. `user` is the proxy wallet a
+    /// Polymarket profile shows.
+    pub async fn wallet_fills(
+        &self,
+        user: &str,
+        from_ms: i64,
+        max_pages: usize,
+    ) -> Result<Fetched, ApiError> {
+        let url = format!("{}/v2/trades", self.data);
+        // The feed's cursor carries the seek anchor only: every page restates the filters.
+        let filters = vec![
+            ("user", user.to_string()),
+            ("taker_only", "false".to_string()),
+            ("start", (from_ms / 1000).max(1).to_string()),
+        ];
+        let mut fetched = Fetched::default();
+        let mut cursor: Option<String> = None;
+        for page in 0..max_pages {
+            let mut query = filters.clone();
+            match &cursor {
+                Some(cursor) => query.push(("cursor", cursor.clone())),
+                None => query.push(("limit", "1000".to_string())),
+            }
+            let trades: TradesPage = fetch_json(VENUE, "/v2/trades", None, || {
+                self.http.get(&url).query(&query)
+            })
+            .await?;
+            fetched
+                .fills
+                .extend(trades.data.0.into_iter().filter_map(|t| t.into_fill(user)));
+            cursor = trades
+                .pagination
+                .filter(|p| p.has_more)
+                .map(|p| p.next_cursor)
+                .filter(|c| !c.is_empty());
+            if cursor.is_none() {
+                break;
+            }
+            fetched.truncated = page + 1 == max_pages;
+        }
+        Ok(fetched)
     }
 
     /// Markets still open for the given condition ids. Closed ones are left out.
@@ -325,6 +440,54 @@ impl PolyClient {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[test]
+    fn decodes_a_page_of_a_wallets_trades() {
+        // Shaped like a live /v2/trades response.
+        let json = r#"{"data":[
+          {"proxy_wallet":"0x35f7738e80ce11986778426f9054c09b453e89f4","side":"SELL","token_id":"111",
+           "condition_id":"0x0F49DB","size":31.51,"price":0.0886347191,"timestamp":1796504515,
+           "title":"Will Gavin Newsom win the 2028 Democratic presidential nomination?","slug":"newsom",
+           "icon":"","event_slug":"democratic-presidential-nominee-2028","outcome":"Yes","outcome_index":0,
+           "name":"","pseudonym":"","bio":"","profile_image":"","profile_image_optimized":"",
+           "transaction_hash":"0x2522"},
+          {"proxy_wallet":"0x35f7738e80ce11986778426f9054c09b453e89f4","side":"BUY","token_id":"222",
+           "condition_id":"0x0f49db","size":"10","price":"0.91","timestamp":1796504469,"title":"","outcome":"No",
+           "outcome_index":1,"transaction_hash":"0x2e7b"},
+          {"side":"HOLD","size":1,"price":0.5,"timestamp":1}
+        ],"pagination":{"limit":3,"offset":0,"has_more":true,"next_cursor":"abc"}}"#;
+        let page: TradesPage = serde_json::from_str(json).unwrap();
+        let next = page.pagination.as_ref().unwrap();
+        assert!(next.has_more && next.next_cursor == "abc");
+        let user = "0x35F7738E80CE11986778426F9054C09B453E89F4";
+        let fills: Vec<Fill> = page
+            .data
+            .0
+            .into_iter()
+            .filter_map(|t| t.into_fill(user))
+            .collect();
+        // A side that is neither buying nor selling is not a fill.
+        assert_eq!(fills.len(), 2);
+        let sale = &fills[0];
+        assert_eq!(
+            (sale.venue, sale.side, sale.role),
+            (TraceVenue::Poly, Side::Sell, None)
+        );
+        assert_eq!(
+            (sale.condition_id.as_deref(), sale.token.as_deref()),
+            (Some("0x0f49db"), Some("111"))
+        );
+        assert_eq!(
+            (sale.at, sale.price, sale.shares),
+            (1_796_504_515_000, 0.0886347191, 31.51)
+        );
+        assert_eq!(sale.address, user.to_lowercase());
+        // Numbers sent as strings read the same.
+        assert_eq!(
+            (fills[1].side, fills[1].price, fills[1].shares),
+            (Side::Buy, 0.91, 10.0)
+        );
+    }
 
     #[test]
     fn decodes_a_gamma_market() {

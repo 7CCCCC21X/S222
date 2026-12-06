@@ -25,6 +25,13 @@ pub struct Config {
     /// How often the full order books of the markets on the board are read, for
     /// quotes that look past dust. `None` leaves them unread.
     pub depth_interval: Option<Duration>,
+    /// Where lasting records go: `DATA_DIR`, or the mount path of a Railway volume.
+    /// `None` keeps them in memory.
+    pub data_dir: Option<std::path::PathBuf>,
+    /// How long records are kept.
+    pub records_retention: Duration,
+    /// Polymarket's Data API, which serves a wallet's trades.
+    pub poly_data_base: String,
     /// The commit this deployment was built from, when the host says: Railway
     /// sets `RAILWAY_GIT_COMMIT_SHA` on deployments triggered from GitHub.
     pub commit: Option<String>,
@@ -55,6 +62,16 @@ impl Config {
             depth_interval: Some(parsed("DEPTH_REFRESH_SECS", 60))
                 .filter(|secs| *secs > 0)
                 .map(|secs: u64| Duration::from_secs(secs.clamp(15, 3600))),
+            data_dir: var("DATA_DIR")
+                .or_else(|| var("RAILWAY_VOLUME_MOUNT_PATH"))
+                .map(std::path::PathBuf::from),
+            records_retention: Duration::from_secs(
+                parsed("RECORDS_RETENTION_DAYS", 90u64).clamp(1, 3650) * 86_400,
+            ),
+            poly_data_base: var("POLYMARKET_DATA_BASE")
+                .unwrap_or_else(|| "https://data-api.polymarket.com".into())
+                .trim_end_matches('/')
+                .to_string(),
             commit: var("RAILWAY_GIT_COMMIT_SHA")
                 .or_else(|| var("GIT_COMMIT"))
                 .and_then(|sha| commit_id(&sha)),

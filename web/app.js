@@ -4,6 +4,7 @@ import { $, h, cents, signedCents, usd, usdWhole, usdCompact, pct, count, daysLe
 import { GapChart } from "./charts.js";
 import { GROUPS, VENUES, venueKey, language, setLanguage, isTranslated, titleOf, otherTitleOf, outcomesOf, tagsOf, rewardTerms, rewardNote, rewardNext, passedOverNote } from "./labels.js";
 import { setupDrawer, openDrawer, openMarket, refreshDrawer } from "./detail.js";
+import { setupTrace, showTrace, redrawTrace, traceStatus } from "./trace.js";
 
 const PAGE = 100;
 const MAX_ROWS = 500;
@@ -39,6 +40,11 @@ const DEFAULTS = {
   rewarded: false,
   resolving: false,
   rounds: false,
+  // The wallet lookup: the wallets, how many days back, and how many minutes
+  // either side of an opportunity on record a fill may be.
+  address: "",
+  days: "7",
+  window: "5",
 };
 
 /** Text inputs and selects, by filter name. */
@@ -181,6 +187,8 @@ let titlesKey = null;
 let pollTimer = null;
 
 const isSolo = () => filters.mode === "solo";
+/** The wallet lookup, which has no board of its own. */
+const isTrace = () => filters.mode === "trace";
 /** The size quotes are asked for, in shares; 0 for the plain top of each book. */
 const sizing = () => {
   const shares = Number.parseFloat(filters.minShares);
@@ -197,7 +205,9 @@ function readHash() {
     const raw = params.get(key);
     result[key] = typeof fallback === "boolean" ? raw === "1" : raw;
   }
-  if (!(result.mode in MODES)) result.mode = DEFAULTS.mode;
+  if (!(result.mode in MODES) && result.mode !== "trace") result.mode = DEFAULTS.mode;
+  // A pasted wallet in a link opens the lookup.
+  if (result.address && !params.has("mode")) result.mode = "trace";
   // A link that gives day bounds without saying so means a custom range.
   if (!params.has("horizon") && (result.minDays || result.maxDays)) result.horizon = "custom";
   // A hand-edited link may name a choice the menus do not offer.
@@ -284,7 +294,11 @@ async function refresh() {
     if (mine !== round) return;
     status = answer;
     renderStatus();
-    if (status.prices) {
+    traceStatus(status);
+    if (isTrace()) {
+      // The lookup asks for its own data; the board waits until it is shown again.
+      delay = status.scan_interval_secs * 1000;
+    } else if (status.prices) {
       const request = listRequest();
       const body = await getJSON(request);
       if (mine !== round) return;
@@ -430,6 +444,7 @@ function tile(label, value, hint) {
 
 /** Headline figures of whatever the filters currently select. */
 function renderTiles() {
+  if (isTrace()) return;
   const summary = dataMode === filters.mode ? data?.summary : null;
   const catalog = status?.catalog;
   const figure = (value, format = count) => (summary ? format(value) : "—");
@@ -512,6 +527,7 @@ function elsewhereNote() {
 const searchesByLink = () => /(predict\.fun|polymarket\.com)\//i.test(filters.q);
 
 function renderBoard() {
+  if (isTrace()) return;
   for (const el of [$("#gap-chart"), $("#pairs"), $("#kpis")]) el.classList.remove("refetching");
   renderTiles();
   if (!isSolo()) {
@@ -528,6 +544,7 @@ function renderBoard() {
 
 /** Before the first scan there is nothing to plot or list; say so instead of drawing empty frames. */
 function renderNoData() {
+  if (isTrace()) return;
   const waiting = status.state === "loading" ? "正在加载市场，马上就有数据…" : "还没有行情数据，原因见页面顶部的提示";
   renderTiles();
   gapChart.setPoints([], waiting);
@@ -581,6 +598,7 @@ function emptyMessage() {
 }
 
 function renderTable() {
+  if (isTrace()) return;
   const mode = MODES[filters.mode];
   const sized = dataMode === filters.mode && data.min_shares > 0;
   $("#table-sub").textContent = sized ? `${mode.note} 报价按一次至少成交 ${count(data.min_shares)} 份计算，不够量的零碎挂单不算。` : mode.note;
@@ -629,11 +647,17 @@ function renderTable() {
 // ── filter controls ────────────────────────────────────────────────────────
 
 const refetch = debounce(() => refresh(), 250);
+/** A wallet address: 0x and 40 hex digits. */
+const WALLET = /(^|[^0-9a-z])0x[0-9a-f]{40}([^0-9a-z]|$)/i;
 
 function onFiltersChanged() {
   limit = PAGE;
   writeHash();
   syncFilterControls();
+  if (isTrace()) {
+    showTrace();
+    return;
+  }
   // Hold the current render, dimmed, until the new slice arrives.
   for (const el of [$("#gap-chart"), $("#pairs"), $("#kpis")]) el.classList.add("refetching");
   if (data) {
@@ -644,6 +668,7 @@ function onFiltersChanged() {
 }
 
 function syncFilterControls() {
+  document.body.dataset.mode = filters.mode;
   for (const button of $("#modes").children) button.setAttribute("aria-pressed", String(button.dataset.mode === filters.mode));
   for (const field of document.querySelectorAll("[data-modes]")) field.hidden = !field.dataset.modes.split(" ").includes(filters.mode);
   for (const field of document.querySelectorAll("[data-horizon]")) field.hidden = isSolo() || filters.horizon !== field.dataset.horizon;
@@ -669,6 +694,11 @@ function setupFilters() {
   for (const [key, selector] of Object.entries(INPUTS)) {
     $(selector).addEventListener("input", (event) => {
       filters[key] = event.target.value;
+      // A wallet, or a profile link, pasted into the search: look it up.
+      if (key === "q" && WALLET.test(filters.q) && !/\/(market|event)\//i.test(filters.q)) {
+        Object.assign(filters, { mode: "trace", address: filters.q.trim(), q: "" });
+        event.target.value = "";
+      }
       onFiltersChanged();
     });
   }
@@ -728,6 +758,7 @@ $("#lang").addEventListener("click", (event) => {
   // What is on screen can be relabelled at once; the request also tells the
   // server which titles the reader is waiting for.
   if (data) renderTable();
+  if (isTrace()) redrawTrace();
   refresh();
 });
 
@@ -760,6 +791,8 @@ setupDrawer({
   rowOf: (id) => $(`#pairs tbody tr[data-id="${CSS.escape(String(id))}"]`),
 });
 setupFilters();
+setupTrace({ getJSON, openDrawer, filters, persist: writeHash });
+if (isTrace()) showTrace();
 syncLanguage();
 renderTiles();
 refresh();

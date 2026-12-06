@@ -14,6 +14,7 @@ use serde::de::DeserializeOwned;
 use crate::arb::{Book, Level, Top};
 use crate::config::Config;
 use crate::http::{ApiError, Lenient, RateGate, fetch_json, flexible_number, nullable, soft};
+use crate::trace::{Fetched, Fill, Role, Side, Venue as TraceVenue};
 
 pub const VENUE: &str = "Predict";
 /// Largest page `GET /v1/markets` serves.
@@ -245,6 +246,120 @@ fn path_segment(raw: &str) -> String {
         .collect()
 }
 
+/// A match event of `GET /v1/orders/matches`: one settlement, with the taker's
+/// fill and every maker's.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawMatch {
+    market: RawMatchMarket,
+    taker: RawOrderFill,
+    #[serde(default, deserialize_with = "nullable")]
+    makers: Vec<RawOrderFill>,
+    #[serde(default, deserialize_with = "nullable")]
+    transaction_hash: String,
+    #[serde(default, deserialize_with = "nullable")]
+    executed_at: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawMatchMarket {
+    id: u64,
+    #[serde(default, deserialize_with = "nullable")]
+    title: String,
+    #[serde(default, deserialize_with = "nullable")]
+    question: String,
+    #[serde(default, deserialize_with = "nullable")]
+    polymarket_condition_ids: Vec<String>,
+}
+
+/// One side of a match. Amounts and prices are decimal strings in wei (10^18).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawOrderFill {
+    /// `Bid` for a buy, `Ask` for a sale.
+    #[serde(default, deserialize_with = "nullable")]
+    quote_type: String,
+    #[serde(default, deserialize_with = "nullable")]
+    amount: String,
+    #[serde(default, deserialize_with = "nullable")]
+    price: String,
+    outcome: Option<RawFillOutcome>,
+    #[serde(default, deserialize_with = "nullable")]
+    signer: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawFillOutcome {
+    #[serde(default, deserialize_with = "nullable")]
+    name: String,
+    #[serde(default, deserialize_with = "nullable")]
+    index_set: u32,
+}
+
+/// A wei amount as a plain number: `"520000000000000000"` is 0.52.
+fn from_wei(raw: &str) -> Option<f64> {
+    let value: f64 = raw.trim().parse().ok()?;
+    Some(value / 1e18).filter(|v| v.is_finite())
+}
+
+impl RawMatch {
+    /// The fills in this match that belong to `address`: its taker order, and
+    /// each of its maker orders.
+    fn fills_of(self, address: &str) -> Vec<Fill> {
+        let at = chrono::DateTime::parse_from_rfc3339(&self.executed_at)
+            .map(|t| t.timestamp_millis())
+            .unwrap_or_default();
+        let market = self.market;
+        let title = if market.question.is_empty() {
+            market.title
+        } else {
+            market.question
+        };
+        let condition = market
+            .polymarket_condition_ids
+            .first()
+            .map(|c| c.to_lowercase());
+        let linked = !market.polymarket_condition_ids.is_empty();
+        let tx = self.transaction_hash;
+        let roles = std::iter::once((Role::Taker, self.taker))
+            .chain(self.makers.into_iter().map(|m| (Role::Maker, m)));
+        roles
+            .filter(|(_, fill)| fill.signer.eq_ignore_ascii_case(address))
+            .filter_map(|(role, fill)| {
+                let side = match fill.quote_type.as_str() {
+                    "Bid" | "BID" | "bid" => Side::Buy,
+                    "Ask" | "ASK" | "ask" => Side::Sell,
+                    _ => return None,
+                };
+                let outcome = fill.outcome?;
+                Some(Fill {
+                    venue: TraceVenue::Predict,
+                    address: address.to_lowercase(),
+                    at,
+                    market_id: Some(market.id),
+                    condition_id: condition.clone(),
+                    linked,
+                    title: title.clone(),
+                    outcome: outcome.name,
+                    first_outcome: match outcome.index_set {
+                        1 => Some(true),
+                        2 => Some(false),
+                        _ => None,
+                    },
+                    token: None,
+                    side,
+                    role: Some(role),
+                    price: from_wei(&fill.price)?,
+                    shares: from_wei(&fill.amount)?,
+                    tx: tx.clone(),
+                })
+            })
+            .collect()
+    }
+}
+
 /// One page of `GET /v1/markets`.
 pub struct MarketsPage {
     pub markets: Vec<Market>,
@@ -462,6 +577,41 @@ impl PredictClient {
             .collect())
     }
 
+    /// What `address` traded since `from_ms`, newest first, as maker or taker, at
+    /// most `max_pages` pages of 150 settlements.
+    pub async fn wallet_fills(
+        &self,
+        address: &str,
+        from_ms: i64,
+        max_pages: usize,
+    ) -> Result<Fetched, ApiError> {
+        let mut fetched = Fetched::default();
+        let mut cursor: Option<String> = None;
+        for page in 0..max_pages {
+            let mut query = vec![
+                ("first", "150".to_string()),
+                ("signerAddress", address.to_string()),
+                ("executedAfter", from_ms.to_string()),
+            ];
+            if let Some(cursor) = &cursor {
+                query.push(("after", cursor.clone()));
+            }
+            // The orders routes count against the trading budget.
+            let matches: Envelope<Lenient<RawMatch>> =
+                self.fetch(&self.trading, "/orders/matches", &query).await?;
+            let empty = matches.data.0.is_empty();
+            fetched
+                .fills
+                .extend(matches.data.0.into_iter().flat_map(|m| m.fills_of(address)));
+            cursor = matches.cursor.filter(|c| !c.is_empty());
+            if cursor.is_none() || empty {
+                break;
+            }
+            fetched.truncated = page + 1 == max_pages;
+        }
+        Ok(fetched)
+    }
+
     /// The full order book of one market.
     pub async fn orderbook(&self, id: u64) -> Result<Book, ApiError> {
         let book: Envelope<RawBook> = self
@@ -558,6 +708,78 @@ mod tests {
             (sparse.spread_threshold, sparse.share_threshold),
             (None, None)
         );
+    }
+
+    #[test]
+    fn a_match_yields_the_fills_of_the_wallet_looked_up() {
+        // Shaped like a live response: a taker buying "Down" against two makers.
+        let json = r#"{"success":true,"cursor":"next","data":[{
+          "market":{"id":5040570,"title":"BTC 15m","question":"Bitcoin Up or Down - December 5, 7:45PM-8PM ET",
+                    "categorySlug":"btc-updown-15m","polymarketConditionIds":["0xABC"],"outcomes":[]},
+          "taker":{"quoteType":"Bid","amount":"31500000000000000000","price":"520000000000000000",
+                   "outcome":{"name":"Down","indexSet":2},"signer":"0xAC0DBa369AdB70c7BabF6430Ac4844782Cb19Ace","hash":"0x1"},
+          "amountFilled":"31500000000000000000","priceExecuted":"520000000000000000",
+          "makers":[
+            {"quoteType":"Bid","amount":"20000000000000000000","price":"480000000000000000",
+             "outcome":{"name":"Up","indexSet":1},"signer":"0x2625FDF816863920d59974488da2f11BFD57C14e","hash":"0x2"},
+            {"quoteType":"Ask","amount":"11500000000000000000","price":"520000000000000000",
+             "outcome":{"name":"Down","indexSet":2},"signer":"0x2625fdf816863920d59974488da2f11bfd57c14e","hash":"0x3"}
+          ],
+          "transactionHash":"0xtx","executedAt":"2026-12-06T00:43:42.000Z"}]}"#;
+        let page: Envelope<Lenient<RawMatch>> = serde_json::from_str(json).unwrap();
+        assert_eq!(page.cursor.as_deref(), Some("next"));
+        let raw = page.data.0;
+
+        // A maker in two orders of the same settlement: a fill for each, whatever the case of the address.
+        let maker = "0x2625fdf816863920d59974488da2f11bfd57c14e";
+        let fills = raw.into_iter().next().unwrap().fills_of(maker);
+        assert_eq!(fills.len(), 2);
+        let first = &fills[0];
+        assert_eq!(
+            (
+                first.role,
+                first.side,
+                first.outcome.as_str(),
+                first.first_outcome
+            ),
+            (Some(Role::Maker), Side::Buy, "Up", Some(true))
+        );
+        assert!((first.price - 0.48).abs() < 1e-12 && (first.shares - 20.0).abs() < 1e-9);
+        assert_eq!(
+            (first.market_id, first.condition_id.as_deref()),
+            (Some(5040570), Some("0xabc"))
+        );
+        assert_eq!(
+            first.title,
+            "Bitcoin Up or Down - December 5, 7:45PM-8PM ET"
+        );
+        assert_eq!(first.at, 1_796_517_822_000);
+        assert!(first.linked && first.address == maker && first.tx == "0xtx");
+        assert_eq!(
+            (fills[1].side, fills[1].first_outcome),
+            (Side::Sell, Some(false))
+        );
+
+        // The taker sees one fill; a stranger none.
+        let page: Envelope<Lenient<RawMatch>> = serde_json::from_str(json).unwrap();
+        let taker = page.data.0.into_iter().next().unwrap();
+        let fills = taker.fills_of("0xac0dba369adb70c7babf6430ac4844782cb19ace");
+        assert_eq!(fills.len(), 1);
+        assert_eq!(
+            (fills[0].role, fills[0].first_outcome),
+            (Some(Role::Taker), Some(false))
+        );
+        let page: Envelope<Lenient<RawMatch>> = serde_json::from_str(json).unwrap();
+        assert!(
+            page.data
+                .0
+                .into_iter()
+                .next()
+                .unwrap()
+                .fills_of("0x0000000000000000000000000000000000000001")
+                .is_empty()
+        );
+        assert_eq!(from_wei("abc"), None);
     }
 
     #[test]

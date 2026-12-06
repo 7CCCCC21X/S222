@@ -9,9 +9,11 @@ mod http;
 mod model;
 mod polymarket;
 mod predict;
+mod records;
 mod scanner;
 #[cfg(test)]
 mod tests;
+mod trace;
 mod translate;
 
 use std::io::IsTerminal;
@@ -49,6 +51,12 @@ async fn main() -> anyhow::Result<()> {
     );
     let port = cfg.port;
     let app = App::new(cfg);
+    let storage = app.records.storage();
+    match (&storage.path, &storage.problem) {
+        (Some(path), _) => tracing::info!("records kept in {}", path.display()),
+        (None, Some(problem)) => tracing::warn!("records kept in memory only: {}", problem.detail),
+        (None, None) => tracing::info!("records kept in memory only: no DATA_DIR or volume"),
+    }
     app.spawn();
 
     // Listen on every interface: a container's port is reached from outside it.
@@ -57,10 +65,14 @@ async fn main() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("cannot listen on {address}"))?;
     tracing::info!("listening on http://{address}");
-    axum::serve(listener, api::router(app))
+    axum::serve(listener, api::router(app.clone()))
         .with_graceful_shutdown(shutdown())
         .await
         .context("server failed")?;
+    // Whatever the last minute added to the records, if the host leaves time for it.
+    if let Err(error) = app.records.flush(chrono::Utc::now().timestamp_millis()) {
+        tracing::warn!("could not write the last records: {error}");
+    }
     Ok(())
 }
 

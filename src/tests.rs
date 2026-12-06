@@ -26,6 +26,114 @@ struct Venues {
     /// How many more times `/clob/prices` answers 500 before it works.
     price_failures: AtomicUsize,
     price_calls: AtomicUsize,
+    /// Calls for a wallet's fills, on either venue.
+    wallet_calls: AtomicUsize,
+}
+
+/// A wallet that trades on Predict, and one that hedges on Polymarket.
+const PREDICT_WALLET: &str = "0x00000000000000000000000000000000000000AA";
+const POLY_WALLET: &str = "0x00000000000000000000000000000000000000bb";
+
+/// A Predict fill: the settlement `minutes_ago`, with the wallet on the side given.
+fn predict_match(
+    market: Value,
+    minutes_ago: i64,
+    as_maker: bool,
+    outcome: (&str, u32),
+    price: &str,
+) -> Value {
+    let at = chrono::Utc::now() - chrono::Duration::minutes(minutes_ago);
+    let fill = |signer: &str| {
+        json!({ "quoteType": "Bid", "amount": "200000000000000000000", "price": price,
+                "outcome": { "name": outcome.0, "indexSet": outcome.1 }, "signer": signer, "hash": "0xh" })
+    };
+    let other = "0x0000000000000000000000000000000000000Ccc";
+    let (taker, maker) = if as_maker {
+        (other, PREDICT_WALLET)
+    } else {
+        (PREDICT_WALLET, other)
+    };
+    json!({
+        "market": market, "taker": fill(taker), "makers": [fill(maker)],
+        "transactionHash": format!("0xtx{minutes_ago}"),
+        "executedAt": at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+    })
+}
+
+/// Predict's settlements, filtered by the wallet in them as Predict does.
+async fn predict_matches(
+    State(venues): State<Arc<Venues>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    venues.wallet_calls.fetch_add(1, Ordering::SeqCst);
+    assert_eq!(query["first"], "150");
+    assert!(query["executedAfter"].parse::<i64>().unwrap() > 0);
+    let linked = |id: u64, condition: &str| json!({ "id": id, "title": "t", "question": format!("Question {id}?"), "polymarketConditionIds": [condition] });
+    let data = if query["signerAddress"].eq_ignore_ascii_case(PREDICT_WALLET) {
+        vec![
+            // YES on the market that crosses, a minute ago, from a resting order.
+            predict_match(
+                linked(1, "0xAAA"),
+                1,
+                true,
+                ("Yes", 1),
+                "320000000000000000",
+            ),
+            // The fair market, two hours ago: before scanning began.
+            predict_match(
+                linked(2, "0xbbb"),
+                120,
+                false,
+                ("No", 2),
+                "500000000000000000",
+            ),
+            // The market only Predict lists.
+            predict_match(
+                json!({ "id": 3, "question": "Only on Predict", "polymarketConditionIds": [] }),
+                2,
+                false,
+                ("Yes", 1),
+                "150000000000000000",
+            ),
+        ]
+    } else {
+        Vec::new()
+    };
+    predict_reply(
+        &headers,
+        json!({ "success": true, "cursor": null, "data": data }),
+    )
+}
+
+/// Polymarket's trade feed for a wallet.
+async fn poly_trades(
+    State(venues): State<Arc<Venues>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    venues.wallet_calls.fetch_add(1, Ordering::SeqCst);
+    assert_eq!(
+        (query["taker_only"].as_str(), query.get("offset")),
+        ("false", None)
+    );
+    let user = query["user"].as_str();
+    if user == "0x00000000000000000000000000000000000000dd" {
+        // A protocol contract, which the feed refuses.
+        let refusal = json!({ "error": "user is a protocol contract", "code": "invalid_request", "retryable": false, "trace_id": "t" });
+        return (StatusCode::BAD_REQUEST, Json(refusal)).into_response();
+    }
+    let data = if user.eq_ignore_ascii_case(POLY_WALLET) {
+        // The hedge: NO on Polymarket, half a minute after the Predict leg.
+        let at = chrono::Utc::now().timestamp() - 30;
+        vec![
+            json!({ "proxy_wallet": POLY_WALLET, "side": "BUY", "token_id": "a-no", "condition_id": "0xaaa",
+                     "size": 190.5, "price": 0.64, "timestamp": at, "title": "Will the first thing happen?",
+                     "outcome": "No", "outcome_index": 1, "transaction_hash": "0xpoly" }),
+        ]
+    } else {
+        Vec::new()
+    };
+    Json(json!({ "data": data, "pagination": { "limit": 1000, "offset": 0, "has_more": false, "next_cursor": null } })).into_response()
 }
 
 fn predict_market(id: u64, question: &str, condition: Option<&str>, trading: &str) -> Value {
@@ -343,6 +451,8 @@ async fn start_venues(key: Option<&str>) -> (Arc<Venues>, Config) {
         .route("/clob/books", post(clob_books))
         .route("/clob/book", get(clob_one_book))
         .route("/clob/prices-history", get(clob_history))
+        .route("/v1/orders/matches", get(predict_matches))
+        .route("/data/v2/trades", get(poly_trades))
         .with_state(venues.clone());
     let base = serve(router).await;
     let config = Config {
@@ -356,6 +466,9 @@ async fn start_venues(key: Option<&str>) -> (Arc<Venues>, Config) {
         catalog_interval: Duration::from_secs(900),
         depth_limit: 50,
         depth_interval: Some(Duration::from_secs(60)),
+        data_dir: None,
+        records_retention: Duration::from_secs(90 * 86_400),
+        poly_data_base: format!("{base}/data"),
         commit: Some("0123456789abcdef0123456789abcdef01234567".to_string()),
         repository: Some("someone/spread-radar".to_string()),
         // The tests fetch translations themselves, where they need them.
@@ -670,6 +783,7 @@ async fn scans_both_venues_and_serves_the_board() {
         "labels.js",
         "util.js",
         "theme.js",
+        "trace.js",
         "app.css",
     ] {
         let asset = http
@@ -1047,6 +1161,177 @@ async fn quotes_for_a_size_look_past_small_orders() {
         pairs("min_shares=abc").await["rows"][0]["predict"]["ask"].as_f64(),
         Some(0.32)
     );
+}
+
+#[tokio::test]
+async fn a_wallet_is_traced_against_the_records() {
+    let (venues, config) = start_venues(Some(KEY)).await;
+    let app = App::new(config);
+    // One scan: the first pair crosses, so an opportunity goes on record.
+    app.run_once().await.unwrap();
+    let api = serve(crate::api::router(app.clone())).await;
+
+    let (_, status) = get_json(&format!("{api}/api/status")).await;
+    let records = &status["records"];
+    assert_eq!(
+        (
+            records["persistent"].as_bool(),
+            records["episodes"].as_u64()
+        ),
+        (Some(false), Some(1))
+    );
+    assert_eq!(records["problem"], Value::Null);
+    assert!(records["since"].as_i64().unwrap() > 0);
+    let (_, listed) = get_json(&format!("{api}/api/records")).await;
+    let row = &listed["rows"][0];
+    assert_eq!(
+        (
+            row["market_id"].as_u64(),
+            row["dir"].as_str(),
+            row["on_board"].as_bool()
+        ),
+        (Some(1), Some("predict_yes"), Some(true))
+    );
+    assert!(row["best_profit"].as_f64().unwrap() > 0.0);
+
+    // Both wallets, pasted with whatever came along.
+    let pasted = format!("predict.fun/profile/{PREDICT_WALLET}, {POLY_WALLET}");
+    let url = format!(
+        "{api}/api/trace?address={}&days=1&window=5",
+        urlencode(&pasted)
+    );
+    let (code, trace) = get_json(&url).await;
+    assert_eq!(code, 200, "{trace}");
+    assert_eq!(trace["addresses"].as_array().unwrap().len(), 2);
+    // Each wallet on each venue: the Predict one only trades there, the other only on Polymarket.
+    let fetched: Vec<(String, String, u64)> = trace["venues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| {
+            (
+                v["venue"].as_str().unwrap().into(),
+                v["address"].as_str().unwrap()[40..].into(),
+                v["fills"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        fetched,
+        [
+            ("predict".into(), "aa".into(), 3),
+            ("poly".into(), "aa".into(), 0),
+            ("predict".into(), "bb".into(), 0),
+            ("poly".into(), "bb".into(), 1)
+        ]
+    );
+    let summary = &trace["summary"];
+    assert_eq!(
+        (
+            summary["markets"].as_u64(),
+            summary["recorded"].as_u64(),
+            summary["no_data"].as_u64(),
+            summary["untracked"].as_u64()
+        ),
+        (Some(3), Some(1), Some(1), Some(1))
+    );
+    let market = |id: u64| {
+        trace["markets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["market_id"] == id)
+            .unwrap()
+            .clone()
+    };
+    // The crossing market: the Predict leg as maker and the Polymarket hedge, both on record, both its direction.
+    let first = market(1);
+    assert_eq!(
+        (first["verdict"].as_str(), first["kind"].as_str()),
+        (Some("recorded"), Some("pair"))
+    );
+    let fills = first["fills"].as_array().unwrap();
+    assert_eq!(fills.len(), 2);
+    for fill in fills {
+        assert_eq!(
+            (
+                fill["verdict"].as_str(),
+                fill["dir"].as_str(),
+                fill["dir_match"].as_bool()
+            ),
+            (Some("recorded"), Some("predict_yes"), Some(true)),
+            "{fill}"
+        );
+    }
+    let predict_leg = fills.iter().find(|f| f["venue"] == "predict").unwrap();
+    assert_eq!(
+        (
+            predict_leg["role"].as_str(),
+            predict_leg["shares"].as_f64(),
+            predict_leg["price"].as_f64()
+        ),
+        (Some("maker"), Some(200.0), Some(0.32))
+    );
+    // YES at 32 cents and NO at 64: 96 cents a pair, 190.5 pairs.
+    assert_eq!(
+        (
+            first["buys"]["pair_cost"].as_f64(),
+            first["buys"]["matched"].as_f64()
+        ),
+        (Some(0.96), Some(190.5))
+    );
+    assert_eq!(first["records"].as_array().unwrap().len(), 1);
+    assert_eq!(first["predict_url"], "https://predict.fun/market/slug-1");
+    // Two hours ago nobody was looking; the market only on Predict is not one the scanner watches.
+    assert_eq!(market(2)["verdict"], "no_data");
+    assert_eq!(
+        (market(3)["verdict"].as_str(), market(3)["kind"].as_str()),
+        (Some("untracked"), Some("solo"))
+    );
+
+    // The same lookup again is served from memory.
+    let calls = venues.wallet_calls.load(Ordering::SeqCst);
+    assert_eq!(calls, 4);
+    assert_eq!(get_json(&url).await.1, trace);
+    assert_eq!(venues.wallet_calls.load(Ordering::SeqCst), calls);
+
+    // A venue that refuses a wallet says so, without failing the lookup.
+    let (code, refused) = get_json(&format!(
+        "{api}/api/trace?address=0x00000000000000000000000000000000000000dd"
+    ))
+    .await;
+    assert_eq!(code, 200);
+    let poly = refused["venues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["venue"] == "poly")
+        .unwrap()
+        .clone();
+    assert!(
+        poly["error"]
+            .as_str()
+            .unwrap()
+            .contains("protocol contract"),
+        "{poly}"
+    );
+    assert_eq!(refused["summary"]["markets"], 0);
+    // Without an address there is nothing to look up.
+    let (code, failure) = get_json(&format!("{api}/api/trace?address=hello")).await;
+    assert_eq!(code, 400);
+    assert!(failure["error"].as_str().unwrap().contains("0x"));
+}
+
+/// Percent-encodes a query value.
+fn urlencode(raw: &str) -> String {
+    raw.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                char::from(b).to_string()
+            }
+            other => format!("%{other:02X}"),
+        })
+        .collect()
 }
 
 #[tokio::test]

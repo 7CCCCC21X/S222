@@ -20,6 +20,7 @@ use crate::http::ApiError;
 use crate::model::{Catalog, Pair, PairState, Snapshot, Solo};
 use crate::polymarket::PolyClient;
 use crate::predict::{self, Market, PredictClient};
+use crate::records::Records;
 use crate::translate::{self, Translations};
 
 /// History is kept at most this long, at one point per minute.
@@ -45,6 +46,8 @@ pub struct App {
     catalog_ready: Notify,
     /// When this process started, in unix milliseconds.
     pub started_at: i64,
+    /// The opportunities seen, and when scans were coming in, kept for looking back.
+    pub records: Records,
 }
 
 /// Progress and failures of the background loops, for the status endpoint.
@@ -78,6 +81,7 @@ struct History {
 
 impl App {
     pub fn new(cfg: Config) -> Arc<App> {
+        let records = Records::open(cfg.data_dir.as_deref(), cfg.records_retention);
         Arc::new(App {
             predict: PredictClient::new(&cfg),
             poly: PolyClient::new(&cfg),
@@ -90,6 +94,7 @@ impl App {
             depths: RwLock::default(),
             catalog_ready: Notify::new(),
             started_at: now_ms(),
+            records,
         })
     }
 
@@ -163,6 +168,7 @@ impl App {
         if let Some(round) = self.cfg.depth_interval {
             tokio::spawn(depth::run(self.clone(), round));
         }
+        tokio::spawn(flush_loop(self.clone()));
     }
 }
 
@@ -174,6 +180,7 @@ impl App {
         self.publish_catalog(catalog);
         let snapshot = scan(self, self.catalog().expect("just published")).await?;
         record_history(self, &snapshot);
+        self.records.observe(&snapshot);
         *self.snapshot.write().expect("snapshot lock") = Some(Arc::new(snapshot));
         Ok(())
     }
@@ -181,6 +188,22 @@ impl App {
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
+}
+
+/// Writes the records once a minute.
+async fn flush_loop(app: Arc<App>) {
+    let mut ticker = tokio::time::interval(Duration::from_secs(60));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticker.tick().await;
+        let app = app.clone();
+        let written = tokio::task::spawn_blocking(move || app.records.flush(now_ms())).await;
+        match written {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!("could not write the records: {error}"),
+            Err(error) => tracing::warn!("writing the records failed: {error}"),
+        }
+    }
 }
 
 async fn catalog_loop(app: Arc<App>) {
@@ -354,6 +377,7 @@ async fn price_loop(app: Arc<App>) {
                     "prices refreshed"
                 );
                 record_history(&app, &snapshot);
+                app.records.observe(&snapshot);
                 *app.snapshot.write().expect("snapshot lock") = Some(Arc::new(snapshot));
                 app.set_health(|h| h.price_error = None);
             }

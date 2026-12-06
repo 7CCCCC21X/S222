@@ -40,10 +40,19 @@ function setBackdropInert(inert) {
   for (const el of document.querySelectorAll("body > header, body > main")) el.inert = inert;
 }
 
-/** Opens the drawer on a market. `kind` is `"pair"` or `"solo"`. */
-export function openDrawer(id, kind, title) {
+/**
+ * Opens the drawer on a market. `kind` is `"pair"` or `"solo"`. `marks` are
+ * trades to show on its price history, as `{ at, price, venue, title }` with
+ * `at` in unix seconds and `price` in the market's first outcome.
+ */
+export function openDrawer(id, kind, title, marks = null) {
   drawer.opener = document.activeElement;
-  Object.assign(drawer, { id, kind, dir: null, detail: null, parts: null, seriesKey: null });
+  Object.assign(drawer, { id, kind, dir: null, detail: null, parts: null, seriesKey: null, marks });
+  // Wide enough a window to hold the trades, where there are some.
+  if (marks?.length) {
+    const age = Date.now() / 1000 - Math.min(...marks.map((m) => m.at));
+    drawer.range = age > 7 * 86_400 ? "1m" : age > 86_400 ? "1w" : "1d";
+  }
   $("#drawer-title").textContent = title ?? `市场 #${id}`;
   $("#drawer-original").textContent = "";
   $("#drawer-tags").replaceChildren();
@@ -513,8 +522,16 @@ async function loadSeries() {
   const paired = kind !== "solo";
   const series = [{ name: "Predict", color: "var(--predict)", points: body.predict, endLabel: paired ? "Predict" : null }];
   if (paired) series.push({ name: "Polymarket", color: "var(--poly)", points: body.poly, endLabel: "Polymarket" });
+  // Trades handed over by a wallet lookup, on the axis of the first outcome.
+  const marks = (drawer.marks ?? []).filter((m) => m.at >= body.from && m.at <= now);
+  const outside = (drawer.marks?.length ?? 0) - marks.length;
+  const markers = marks.map((m) => ({ x: m.at, y: m.price, color: `var(--${m.venue})`, className: "fill-mark", title: m.title }));
   // One series needs no legend: the card's title already names it.
-  parts.seriesLegend.replaceChildren(...(paired ? series.map((s) => h("span", null, h("i", { class: "key line", style: { background: s.color } }), s.name)) : []));
+  const legend = paired ? series.map((s) => h("span", null, h("i", { class: "key line", style: { background: s.color } }), s.name)) : [];
+  if (drawer.marks?.length) {
+    legend.push(h("span", null, h("i", { class: "key ring" }), `这个地址的成交 ${count(marks.length)} 笔${outside ? `（另有 ${count(outside)} 笔不在这个时间范围）` : ""}`));
+  }
+  parts.seriesLegend.replaceChildren(...legend);
   parts.seriesChart.update({
     height: 210,
     label: paired ? "两边历史价格" : "Predict 历史价格",
@@ -524,6 +541,7 @@ async function loadSeries() {
     xDomain: [body.from, now],
     xFormat: drawer.range === "1d" ? clock : monthDay,
     yFormat: (y) => cents(y, 1),
+    markers,
     readout: timeReadout(series, {
       xFormat: dateTime,
       yFormat: (y) => cents(y),

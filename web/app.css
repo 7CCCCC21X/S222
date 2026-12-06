@@ -648,6 +648,17 @@ main {
   stroke-width: 2;
 }
 
+/* A wallet's trade on a price history: the venue's colour inside an ink ring. */
+.chart svg .fill-mark {
+  stroke: var(--ink);
+  stroke-width: 1.5;
+}
+
+.key.ring {
+  background: transparent;
+  box-shadow: inset 0 0 0 2px var(--ink);
+}
+
 .chart svg .crosshair {
   stroke: var(--axis);
   stroke-width: 1;
@@ -948,6 +959,151 @@ table.pairs {
 .howto b {
   color: var(--ink);
   font-weight: 600;
+}
+
+/* ── wallet lookup ───────────────────────────────────── */
+
+/* The lookup replaces the board: the other views' filters, figures, chart and table. */
+body[data-mode="trace"] .filters > :not(#modes),
+body[data-mode="trace"] #kpis,
+body[data-mode="trace"] #gap-card,
+body[data-mode="trace"] #table-card,
+body:not([data-mode="trace"]) #trace {
+  display: none;
+}
+
+.trace,
+.trace-result {
+  display: grid;
+  gap: 16px;
+}
+
+.trace-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 12px;
+}
+
+.trace-form .field.search.grow {
+  flex: 1 1 420px;
+  max-width: none;
+}
+
+.btn.primary {
+  height: 36px;
+  padding: 0 18px;
+  border-color: var(--ink);
+  background: var(--ink);
+  color: var(--surface);
+  font-weight: 600;
+}
+
+.btn.primary:hover {
+  opacity: 0.88;
+  background: var(--ink);
+}
+
+.trace-records {
+  margin-top: 10px;
+  color: var(--ink-2);
+  font-size: 12.5px;
+}
+
+.trace-records.warn {
+  color: var(--ink);
+}
+
+.trace-records code,
+.trace-venues code,
+.trace-detail code {
+  font: 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.trace-venues {
+  margin: 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 2px;
+  font-size: 13px;
+}
+
+.trace-venues .warn {
+  color: var(--ink);
+}
+
+.small {
+  margin-top: 6px;
+  font-size: 12px;
+}
+
+.verdict-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 21px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--ink-2);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+/* The verdict is in the words and the glyph; the tint only helps scanning a long list. */
+.verdict-badge.recorded {
+  background: color-mix(in srgb, var(--good) 16%, transparent);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.verdict-badge.missed {
+  box-shadow: inset 0 0 0 1px var(--warning);
+  color: var(--ink);
+}
+
+.trace-table tbody tr[aria-expanded="true"] {
+  background: var(--hover);
+}
+
+.trace-table tr.trace-detail {
+  cursor: default;
+}
+
+.trace-table tr.trace-detail:hover {
+  background: transparent;
+}
+
+.trace-detail > td {
+  padding: 4px 20px 16px !important;
+  text-align: left !important;
+  white-space: normal;
+  background: var(--surface-2);
+}
+
+.trace-detail h3 {
+  margin: 12px 0 2px;
+  font-size: 12.5px;
+  font-weight: 650;
+}
+
+.trace-detail .data-table .scroll.tall {
+  max-height: 340px;
+}
+
+.trace-detail .data-table .left {
+  text-align: left;
+}
+
+.trace-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  padding-top: 8px;
+}
+
+.pairs tbody tr.static {
+  cursor: default;
 }
 
 /* Which build is running: for telling whether a deployment has caught up. */

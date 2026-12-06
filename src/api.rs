@@ -11,6 +11,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use futures::FutureExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
@@ -20,11 +21,12 @@ use crate::arb::{self, Book, Direction, Fee, Legs, Level, Top};
 use crate::depth::{self, Depths, Venue};
 use crate::model::{Depth, Group, MIN_COUNTED_PROFIT, Pair, PairState, Reward, RewardSpan, Solo};
 use crate::scanner::App;
+use crate::trace::{self, OnRecord};
 use crate::translate::{Translated, Translations};
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 /// The dashboard's files, compiled into the binary: `(name, content type, body)`.
-const ASSETS: [(&str, &str, &str); 7] = [
+const ASSETS: [(&str, &str, &str); 8] = [
     (
         "app.css",
         "text/css; charset=utf-8",
@@ -35,6 +37,7 @@ const ASSETS: [(&str, &str, &str); 7] = [
     ("detail.js", JAVASCRIPT, include_str!("../web/detail.js")),
     ("labels.js", JAVASCRIPT, include_str!("../web/labels.js")),
     ("theme.js", JAVASCRIPT, include_str!("../web/theme.js")),
+    ("trace.js", JAVASCRIPT, include_str!("../web/trace.js")),
     ("util.js", JAVASCRIPT, include_str!("../web/util.js")),
 ];
 const JAVASCRIPT: &str = "text/javascript; charset=utf-8";
@@ -55,6 +58,15 @@ const CACHE_ENTRIES: usize = 400;
 /// Most uncached detail and history lookups served per minute, across all visitors.
 /// Each costs a request or more against the Predict key the scanner also runs on.
 const LOOKUPS_PER_MINUTE: u32 = 90;
+/// Most wallet lookups served per minute, across all visitors. Each pages through
+/// up to [`TRACE_PREDICT_PAGES`] and [`TRACE_POLY_PAGES`] pages per wallet.
+const TRACES_PER_MINUTE: u32 = 10;
+/// How long a wallet lookup is served again before both venues are asked afresh.
+const TRACE_TTL: Duration = Duration::from_secs(60);
+/// Pages of fills read per wallet: 150 settlements a page on Predict, 1,000
+/// fills a page on Polymarket.
+const TRACE_PREDICT_PAGES: usize = 20;
+const TRACE_POLY_PAGES: usize = 5;
 /// What the dashboard's own pages may load: only this origin.
 const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
      img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
@@ -69,24 +81,34 @@ struct Ctx {
     upstream: Arc<Semaphore>,
     /// Bounds how often they can, so browsing cannot starve the scanner of its API quota.
     budget: Arc<Mutex<Budget>>,
+    /// Wallet lookups, which page through both venues' fills: kept a minute, and few a minute.
+    traces: Arc<Mutex<HashMap<String, (Instant, Bytes)>>>,
+    trace_budget: Arc<Mutex<Budget>>,
 }
 
 /// A count of venue lookups allowed per minute, shared by all visitors.
 struct Budget {
     window_started: Instant,
     used: u32,
+    limit: u32,
 }
 
 impl Budget {
+    fn new(limit: u32) -> Budget {
+        Budget {
+            window_started: Instant::now(),
+            used: 0,
+            limit,
+        }
+    }
+
     fn take(&mut self, now: Instant) -> bool {
         if now.duration_since(self.window_started) >= Duration::from_secs(60) {
-            *self = Budget {
-                window_started: now,
-                used: 0,
-            };
+            self.window_started = now;
+            self.used = 0;
         }
         self.used += 1;
-        self.used <= LOOKUPS_PER_MINUTE
+        self.used <= self.limit
     }
 }
 
@@ -147,10 +169,9 @@ pub fn router(app: Arc<App>) -> Router {
         details: Cache::default(),
         series: Cache::default(),
         upstream: Arc::new(Semaphore::new(6)),
-        budget: Arc::new(Mutex::new(Budget {
-            window_started: Instant::now(),
-            used: 0,
-        })),
+        budget: Arc::new(Mutex::new(Budget::new(LOOKUPS_PER_MINUTE))),
+        traces: Arc::default(),
+        trace_budget: Arc::new(Mutex::new(Budget::new(TRACES_PER_MINUTE))),
     };
     Router::new()
         .route("/", get(index))
@@ -164,6 +185,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/solo/{id}", get(solo_detail))
         .route("/api/solo/{id}/series", get(solo_series))
         .route("/api/titles", get(titles))
+        .route("/api/trace", get(trace_wallets))
+        .route("/api/records", get(records))
         .layer(CompressionLayer::new())
         .layer(axum::middleware::map_response(security_headers))
         .with_state(ctx)
@@ -336,6 +359,7 @@ async fn status(State(ctx): State<Ctx>) -> Json<Value> {
         "totals": snapshot.as_ref().map(|s| totals_json(&s.totals)),
         "errors": { "catalog": health.catalog_error, "prices": health.price_error },
         "version": env!("CARGO_PKG_VERSION"),
+        "records": records_json(app),
         // Which build is answering: a site that deploys from a branch can lag behind it.
         "build": {
             "commit": app.cfg.commit,
@@ -1618,6 +1642,233 @@ async fn titles(State(ctx): State<Ctx>, Query(query): Query<TitlesQuery>) -> Res
         .into_response()
 }
 
+/// Where the records are kept, since when, and how many there are.
+fn records_json(app: &App) -> Value {
+    let storage = app.records.storage();
+    let (since, episodes) = app.records.extent().unwrap_or_default();
+    json!({
+        "persistent": storage.persistent,
+        "path": storage.path,
+        "problem": storage.problem,
+        "retention_days": app.cfg.records_retention.as_secs() / 86_400,
+        "since": since,
+        "episodes": episodes,
+    })
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct TraceQuery {
+    /// One to three wallets, or any text with them in it, such as profile links.
+    address: Option<String>,
+    /// How many days back to look, 1 to 90. Seven by default.
+    days: Option<String>,
+    /// How many minutes from an opportunity on record a fill may be and still count
+    /// as made at the time, 1 to 120. Five by default.
+    window: Option<String>,
+}
+
+/// What a wallet traded on either venue, market by market, against what the
+/// scanner had on record at the time.
+async fn trace_wallets(
+    State(ctx): State<Ctx>,
+    Query(query): Query<TraceQuery>,
+) -> Result<Response, ApiFailure> {
+    let addresses = trace::addresses_in(query.address.as_deref().unwrap_or_default());
+    if addresses.is_empty() {
+        return Err(ApiFailure(
+            StatusCode::BAD_REQUEST,
+            "no wallet address: paste one, 0x followed by 40 hex digits".into(),
+        ));
+    }
+    let days = number(&query.days)
+        .map_or(7, |d| d.round() as i64)
+        .clamp(1, 90);
+    let window_min = number(&query.window)
+        .map_or(5, |w| w.round() as i64)
+        .clamp(1, 120);
+    let key = format!("{}|{days}|{window_min}", addresses.join(","));
+    if let Some((at, body)) = ctx.traces.lock().expect("trace cache lock").get(&key)
+        && at.elapsed() < TRACE_TTL
+    {
+        return Ok(json_body(body.clone()));
+    }
+    if !ctx
+        .trace_budget
+        .lock()
+        .expect("budget lock")
+        .take(Instant::now())
+    {
+        return Err(ApiFailure(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many wallet lookups this minute, try again shortly".into(),
+        ));
+    }
+
+    let now = now_ms();
+    let from = now - days * 86_400_000;
+    let window_ms = window_min * 60_000;
+    // Every wallet on both venues at once: an address is usually only on one.
+    let app = &ctx.app;
+    let lookups = addresses.iter().flat_map(|address| {
+        let predict = async move {
+            let fetched = app
+                .predict
+                .wallet_fills(address, from, TRACE_PREDICT_PAGES)
+                .await;
+            (trace::Venue::Predict, address, fetched)
+        };
+        let poly = async move {
+            let fetched = app.poly.wallet_fills(address, from, TRACE_POLY_PAGES).await;
+            (trace::Venue::Poly, address, fetched)
+        };
+        [predict.boxed(), poly.boxed()]
+    });
+    let results = futures::future::join_all(lookups).await;
+    let mut fills = Vec::new();
+    let mut venues = Vec::new();
+    for (venue, address, fetched) in results {
+        let (count, truncated, oldest, error) = match fetched {
+            Ok(fetched) => {
+                let (count, oldest) = (fetched.fills.len(), fetched.oldest());
+                fills.extend(fetched.fills);
+                (count, fetched.truncated, oldest, None)
+            }
+            Err(error) => (0, false, None, Some(error.to_string())),
+        };
+        venues.push(json!({
+            "venue": venue,
+            "address": address,
+            "fills": count,
+            // A busy wallet fills the page limit before the window's start: then
+            // its fills reach back only to the oldest one.
+            "truncated": truncated,
+            "oldest": oldest,
+            "error": error,
+        }));
+    }
+
+    // The records of the markets traded, over the window of the lookup.
+    let ids: Vec<u64> = fills
+        .iter()
+        .filter_map(|f| f.market_id)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let conditions: Vec<String> = fills
+        .iter()
+        .filter_map(|f| f.condition_id.clone())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let app = ctx.app.clone();
+    let on_record = tokio::task::spawn_blocking(move || -> rusqlite::Result<OnRecord> {
+        Ok(OnRecord {
+            episodes: app.records.episodes_of(
+                &ids,
+                &conditions,
+                from - window_ms,
+                now + window_ms,
+            )?,
+            coverage: app.records.coverage(from - window_ms, now)?,
+        })
+    })
+    .await
+    .map_err(|e| ApiFailure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| {
+        ApiFailure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("records unreadable: {e}"),
+        )
+    })?;
+
+    let catalog = ctx.app.catalog().unwrap_or_default();
+    let (markets, summary) = {
+        let translations = ctx.app.translations();
+        trace::analyse(&fills, &catalog, &translations, &on_record, window_ms)
+    };
+    // Titles not yet translated go to the front of the queue, for the next look.
+    let traded: std::collections::HashSet<u64> = fills.iter().filter_map(|f| f.market_id).collect();
+    let untranslated: Vec<&str> = {
+        let translations = ctx.app.translations();
+        catalog
+            .pairs
+            .iter()
+            .filter(|p| traded.contains(&p.id) && translations.get(p.id).is_none())
+            .map(|p| p.category_slug.as_str())
+            .collect()
+    };
+    ctx.expect_titles(&Some("zh".to_string()), untranslated);
+    let body = json!({
+        "addresses": addresses,
+        "from": from,
+        "to": now,
+        "days": days,
+        "window_min": window_min,
+        "venues": venues,
+        "records": records_json(&ctx.app),
+        "coverage": on_record.coverage.iter().map(|span| [span.from, span.to]).collect::<Vec<_>>(),
+        "summary": summary,
+        "markets": markets,
+    });
+    let body = Bytes::from(body.to_string());
+    let mut traces = ctx.traces.lock().expect("trace cache lock");
+    traces.retain(|_, (at, _)| at.elapsed() < TRACE_TTL);
+    traces.insert(key, (Instant::now(), body.clone()));
+    Ok(json_body(body))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RecordsQuery {
+    /// How many days back, 1 to 3650. Seven by default.
+    days: Option<String>,
+    /// Most rows, 1 to 1,000. Two hundred by default.
+    limit: Option<String>,
+    /// Least USD the books would have locked in. None by default.
+    min_profit: Option<String>,
+}
+
+/// The opportunities on record, latest first.
+async fn records(
+    State(ctx): State<Ctx>,
+    Query(query): Query<RecordsQuery>,
+) -> Result<Response, ApiFailure> {
+    let days = number(&query.days)
+        .map_or(7, |d| d.round() as i64)
+        .clamp(1, 3650);
+    let limit = number(&query.limit)
+        .map_or(200, |l| l.round() as usize)
+        .clamp(1, 1000);
+    let from = now_ms() - days * 86_400_000;
+    let min_profit = number(&query.min_profit).unwrap_or(0.0).max(0.0);
+    let app = ctx.app.clone();
+    let episodes = tokio::task::spawn_blocking(move || app.records.recent(from, min_profit, limit))
+        .await
+        .map_err(|e| ApiFailure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| {
+            ApiFailure(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("records unreadable: {e}"),
+            )
+        })?;
+    let catalog = ctx.app.catalog().unwrap_or_default();
+    let on_board: std::collections::HashSet<u64> = catalog.pairs.iter().map(|p| p.id).collect();
+    let rows: Vec<Value> = {
+        let translations = ctx.app.translations();
+        episodes
+            .iter()
+            .map(|e| {
+                let mut row = trace::episode_json(e);
+                row["title_zh"] = json!(translations.get(e.market_id).map(|t| &t.question));
+                row["on_board"] = json!(on_board.contains(&e.market_id));
+                row
+            })
+            .collect()
+    };
+    Ok(Json(json!({ "records": records_json(&ctx.app), "rows": rows })).into_response())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1778,10 +2029,8 @@ mod tests {
     #[test]
     fn budget_refuses_past_the_limit_and_refills_each_minute() {
         let start = Instant::now();
-        let mut budget = Budget {
-            window_started: start,
-            used: 0,
-        };
+        let mut budget = Budget::new(LOOKUPS_PER_MINUTE);
+        budget.window_started = start;
         assert!((0..LOOKUPS_PER_MINUTE).all(|_| budget.take(start)));
         assert!(!budget.take(start + Duration::from_secs(59)));
         assert!(budget.take(start + Duration::from_secs(60)));

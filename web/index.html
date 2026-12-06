@@ -51,6 +51,7 @@
           <button type="button" data-mode="maker" aria-pressed="false" title="在 Predict 挂单，成交后去 Polymarket 吃单对冲">挂单对冲</button>
           <button type="button" data-mode="gap" aria-pressed="false" title="两边中间价的差距">中间价差</button>
           <button type="button" data-mode="solo" aria-pressed="false" title="只在 Predict 上有、Polymarket 没有对应的市场">Predict 独立</button>
+          <button type="button" data-mode="trace" aria-pressed="false" title="查一个地址在两边的成交，对照我们当时有没有记录到价差">地址回溯</button>
         </div>
         <label class="field search">
           <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
@@ -152,7 +153,48 @@
         </div>
       </section>
 
-      <section class="card" aria-labelledby="table-title">
+      <section class="trace" id="trace" aria-labelledby="trace-title">
+        <section class="card">
+          <div class="card-head">
+            <h2 id="trace-title">地址回溯</h2>
+            <p class="sub">查一个钱包在 Predict 和 Polymarket 上的成交，逐笔对照我们当时有没有记录到这个市场扣费后有价差。套利两边通常用不同的钱包，可以同时填。</p>
+          </div>
+          <div class="card-body">
+            <form id="trace-form" class="trace-form">
+              <label class="field search grow">
+                <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+                  <circle cx="7" cy="7" r="5" fill="none" stroke="currentColor" stroke-width="1.6" />
+                  <path d="M11 11l3.5 3.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+                </svg>
+                <input id="t-address" type="search" placeholder="粘贴钱包地址或个人主页网址，最多 3 个，用空格分开" autocomplete="off" spellcheck="false" aria-label="钱包地址" />
+              </label>
+              <label class="field">
+                时间
+                <select id="t-days">
+                  <option value="1">最近 1 天</option>
+                  <option value="7">最近 7 天</option>
+                  <option value="30">最近 30 天</option>
+                  <option value="90">最近 90 天</option>
+                </select>
+              </label>
+              <label class="field" title="成交和我们记录到的机会相差多久以内，算「当时有记录」">
+                对照窗口
+                <select id="t-window">
+                  <option value="2">±2 分钟</option>
+                  <option value="5">±5 分钟</option>
+                  <option value="15">±15 分钟</option>
+                  <option value="60">±1 小时</option>
+                </select>
+              </label>
+              <button type="submit" class="btn primary">查询</button>
+            </form>
+            <p class="trace-records" id="t-records"></p>
+          </div>
+        </section>
+        <div class="trace-result" id="t-result"></div>
+      </section>
+
+      <section class="card" id="table-card" aria-labelledby="table-title">
         <div class="card-head">
           <h2 id="table-title">市场列表</h2>
           <p class="sub" id="table-sub"></p>
@@ -195,6 +237,9 @@
           </p>
           <p>
             <b>Predict 独立市场：</b>Predict 上开放、但没有标注 Polymarket 对应市场的问题，没有可比的另一边，只列出它自己的盘口、成交额和挂单积分。其中 5 分钟 / 15 分钟一期的涨跌轮次数量很多，默认不显示。
+          </p>
+          <p>
+            <b>地址回溯：</b>在「地址回溯」里粘贴一个钱包地址（或 Predict、Polymarket 的个人主页网址），会列出它最近在两边成交过的市场，并逐笔对照我们当时的记录：成交前后（对照窗口内）记录到这个市场扣费后有价差就是「当时有记录」，扫描在运行但没记录到是「没记录到」，那时服务没在运行或早于记录开始是「那时没在扫描」。只在一个平台上的市场不在扫描范围。卖出一种结果等价于买入另一种，所以卖出也按对应的方向对照。我们的记录只有挂了 Volume 才会长期保存，否则重启就清空。
           </p>
           <p>
             <b>按份额报价（过滤灰尘单）：</b>盘口第一档常常只挂着几份，这样的价格谁也成交不了多少，却会让价差和套利看起来存在。在「份额 ≥」里填一个数 N，所有报价都改成「一次至少能成交 N 份的那个价格」：从第一档往下累计，挂单量加到 N 份的那一档才算数，前面不够量的零碎挂单被跳过（被跳过的第一档写在报价下面）。净价差、中间价差、挂单保本价都按这个价格重算；套利还要求能锁定的份数不少于 N。哪一边的盘口凑不够 N 份，那一边就没有报价。完整盘口由后台定期读取：长期市场约每分钟一次，比赛盘和涨跌轮次几分钟一次，所以这些报价比第一档行情稍旧；有正价差的市场每轮都会读最新盘口。积分是否计分仍按盘口实际的第一档判断。
