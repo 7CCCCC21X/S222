@@ -3,6 +3,7 @@
 
 mod api;
 mod arb;
+mod buy;
 mod config;
 mod depth;
 mod http;

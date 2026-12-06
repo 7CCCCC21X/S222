@@ -2,21 +2,49 @@
 // A pair shows both venues and the arbitrage between them; a Predict-only market
 // shows its single book.
 
-import { $, h, cents, signedCents, usd, usdWhole, usdCompact, pct, count, daysLeft, dateTime, dateTimeYear, clock, monthDay, niceTicks, timeTicks } from "./util.js";
+import { $, h, cents, signedCents, usd, usdWhole, usdCompact, pct, count, daysLeft, ago, dateTime, dateTimeYear, clock, monthDay, niceTicks, timeTicks } from "./util.js";
 import { SeriesChart, timeReadout } from "./charts.js";
-import { GROUPS, VENUES, venueKey, venueUrl, titleOf, otherTitleOf, outcomesOf, tagsOf, rewardTerms, rewardState, rewardNext, passedOverNote } from "./labels.js";
+import { GROUPS, VENUES, venueKey, venueUrl, titleOf, otherTitleOf, outcomesOf, tagsOf, rewardTerms, rewardState, rewardNext, passedOverNote, predictLabelOf } from "./labels.js";
 
 const RANGES = { "1d": "1 天", "1w": "1 周", "1m": "1 月" };
 /** Price levels shown on each side of a book. */
 const BOOK_LEVELS = 8;
+/** How often an open drawer reads its books again, in milliseconds. */
+const DETAIL_EVERY = 5000;
+/** Past this age, in milliseconds, the prices on show are marked as old. */
+const STALE_AFTER = 20_000;
+/** Polymarket's prices a buy can be measured against. */
+const ANCHORS = { ask: "卖一", mid: "中间价", bid: "买一" };
 
-const drawer = { id: null, kind: null, dir: null, range: "1d", detail: null, opener: null, parts: null, seriesKey: null };
+const drawer = {
+  id: null,
+  kind: null,
+  dir: null,
+  range: "1d",
+  detail: null,
+  opener: null,
+  parts: null,
+  seriesKey: null,
+  // Reading the books: the timer for the next read, a count that drops late
+  // answers, when the latest read was asked for and when its answer came, and
+  // why the last one failed, if it did.
+  timer: null,
+  seq: 0,
+  requestedAt: 0,
+  receivedAt: 0,
+  failure: null,
+  // The outright-buy sums: which outcome, the budget, the measure, the least discount.
+  buy: null,
+  buyFirst: false,
+};
 let getJSON = null;
 let onToggle = () => {};
 /** Finds the table row of a market, for returning focus to it. */
 let rowOf = () => null;
 /** The query the list's settings add to a detail request, such as the size to quote for. */
 let detailQuery = () => "";
+/** The list's outright-buy settings, which the drawer's sums start from. */
+let buySettings = () => ({ budget: 100, anchor: "ask", minDiscount: 0 });
 
 const endpoint = () => (drawer.kind === "solo" ? `/api/solo/${drawer.id}` : `/api/pairs/${drawer.id}`);
 
@@ -28,6 +56,7 @@ export function setupDrawer(options) {
   onToggle = options.onToggle;
   rowOf = options.rowOf;
   detailQuery = options.query;
+  buySettings = options.buySettings ?? buySettings;
   $("#drawer-close").addEventListener("click", closeDrawer);
   $("#scrim").addEventListener("click", closeDrawer);
   document.addEventListener("keydown", (event) => {
@@ -43,11 +72,14 @@ function setBackdropInert(inert) {
 /**
  * Opens the drawer on a market. `kind` is `"pair"` or `"solo"`. `marks` are
  * trades to show on its price history, as `{ at, price, venue, title }` with
- * `at` in unix seconds and `price` in the market's first outcome.
+ * `at` in unix seconds and `price` in the market's first outcome. `outcome`
+ * (`"first"` or `"second"`) opens on buying that outcome outright, first thing.
  */
-export function openDrawer(id, kind, title, marks = null) {
+export function openDrawer(id, kind, title, marks = null, { outcome = null } = {}) {
   drawer.opener = document.activeElement;
-  Object.assign(drawer, { id, kind, dir: null, detail: null, parts: null, seriesKey: null, marks });
+  clearTimeout(drawer.timer);
+  Object.assign(drawer, { id, kind, dir: null, detail: null, parts: null, seriesKey: null, marks, failure: null, receivedAt: 0 });
+  Object.assign(drawer, { buy: { outcome, ...buySettings() }, buyFirst: outcome != null });
   // Wide enough a window to hold the trades, where there are some.
   if (marks?.length) {
     const age = Date.now() / 1000 - Math.min(...marks.map((m) => m.at));
@@ -70,6 +102,7 @@ export function closeDrawer() {
   if (drawer.id == null) return;
   const id = drawer.id;
   drawer.id = null;
+  clearTimeout(drawer.timer);
   $("#drawer").hidden = true;
   $("#scrim").hidden = true;
   setBackdropInert(false);
@@ -80,28 +113,63 @@ export function closeDrawer() {
   opener?.focus?.();
 }
 
-/** Reads the open market's books again. Called on every refresh of the board. */
+/**
+ * Reads the open market's books again, unless that was just done. Called on
+ * every refresh of the board; the drawer also reads them every few seconds.
+ */
 export function refreshDrawer() {
-  if (drawer.id != null) loadDetail();
+  if (drawer.id != null && Date.now() - drawer.requestedAt > 2000) loadDetail();
 }
 
 async function loadDetail() {
-  const id = drawer.id;
+  clearTimeout(drawer.timer);
+  const { id } = drawer;
+  const seq = ++drawer.seq;
+  drawer.requestedAt = Date.now();
   try {
     const detail = await getJSON(endpoint() + detailQuery());
-    if (drawer.id !== id) return;
-    drawer.detail = detail;
+    if (seq !== drawer.seq || drawer.id !== id) return;
+    Object.assign(drawer, { detail, receivedAt: Date.now(), failure: null });
     render();
   } catch (error) {
-    if (drawer.id !== id || drawer.detail) return;
-    $("#drawer-body").replaceChildren(h("p", { class: "muted" }, `读取盘口失败：${error.message}`));
+    if (seq !== drawer.seq || drawer.id !== id) return;
+    drawer.failure = error.message;
+    // With nothing read yet there is nothing to keep showing.
+    if (!drawer.detail) $("#drawer-body").replaceChildren(h("p", { class: "muted" }, `读取盘口失败：${error.message}。几秒后自动重试。`));
+    else renderFreshness();
   }
+  // In a background tab the board stops polling, and so does this; it catches up when shown.
+  if (drawer.id === id && !document.hidden) drawer.timer = setTimeout(loadDetail, DETAIL_EVERY);
 }
 
 function render() {
   if (drawer.kind === "solo") renderSolo();
   else renderPair();
+  renderFreshness();
   loadSeries();
+}
+
+/** How old the books on show are, as of now: their age when served, and since. */
+const bookAge = () => drawer.detail.now - drawer.detail.at + (Date.now() - drawer.receivedAt);
+
+/**
+ * When the books on show were read, and whether they can still be trusted:
+ * a refresh that failed, or one long overdue, leaves old prices on screen.
+ */
+function renderFreshness() {
+  const { parts } = drawer;
+  if (!parts?.freshness || !drawer.detail) return;
+  const age = bookAge();
+  const stale = drawer.failure != null || age > STALE_AFTER;
+  parts.freshness.className = stale ? "freshness stale" : "freshness";
+  parts.freshness.replaceChildren(
+    drawer.failure != null
+      ? `⚠ 刷新失败：${drawer.failure}。下面是 ${ago(age)}读取的盘口，报价可能已过期，正在重试。`
+      : stale
+        ? `⚠ 报价已过期：下面是 ${ago(age)}读取的盘口。`
+        : `实时盘口 · ${ago(age)}读取 · 每 ${DETAIL_EVERY / 1000} 秒刷新`,
+  );
+  for (const el of [parts.quotes, parts.buyCard]) el?.classList.toggle("stale", stale);
 }
 
 const card = (title, sub, ...body) =>
@@ -209,6 +277,8 @@ function pairParts() {
   if (drawer.parts) return drawer.parts;
   const parts = {
     ...historyParts(),
+    ...buyParts(),
+    freshness: h("p", { class: "freshness", role: "status" }),
     quotes: h("div", { class: "quotes" }),
     dirs: h("div", { class: "seg", role: "group", "aria-label": "方向" }),
     verdict: h("div", { class: "verdict" }),
@@ -222,9 +292,14 @@ function pairParts() {
   parts.curveChart = new SeriesChart(parts.curve);
   parts.edgeChart = new SeriesChart(parts.edge);
   parts.edgeCard = card("这个机会的持续情况", "服务启动以来每分钟记录的可锁定利润；归零表示价差消失。", parts.edge, parts.edgeTable);
+  const arbitrage = card("吃单套利拆解", "按两边实时盘口计算，价格均含吃单手续费。", parts.dirs, h("div", { style: { height: "10px" } }), parts.verdict, parts.plan, parts.curveLegend, parts.curve);
+  // Opened from the outright-buy list, the sums for that come first.
+  const [first, second] = drawer.buyFirst ? [parts.buyCard, arbitrage] : [arbitrage, parts.buyCard];
   $("#drawer-body").replaceChildren(
+    parts.freshness,
     parts.quotes,
-    card("吃单套利拆解", "按两边实时盘口计算，价格均含吃单手续费。", parts.dirs, h("div", { style: { height: "10px" } }), parts.verdict, parts.plan, parts.curveLegend, parts.curve),
+    first,
+    second,
     card("两边盘口", "都按第一个结果计价；买另一个结果的价格 = 1 − 这里的买价。", parts.books),
     card("价格走势", "两边各自的历史价格。Predict 的历史接口只精确到 1%。", parts.ranges, parts.seriesLegend, parts.series, parts.seriesTable),
     parts.edgeCard,
@@ -281,25 +356,27 @@ function renderPair() {
           ? "✕ 这个方向有一条腿没有报价，无法成交"
           : `✕ 这个方向现在没有价差：第一档扣费后每份 ${signedCents(direction.net)}`,
   );
-  const row = (label, value, cls) => h("div", { class: cls ? `plan-row ${cls}` : "plan-row" }, h("span", null, label), h("b", null, value));
+  // Quoted for a size, a leg's price is where that many shares can be had, not the top.
+  const at = shares > 0 ? `（按 ${count(shares)} 份报价）` : "（第一档）";
   const legRow = (venue, outcome, price, fee) =>
-    row([venueKey(venue), `${VENUES[venue]} 买 ${outcome}（第一档）`], price == null ? "—" : `${cents(price)} + 手续费 ${cents(fee, 3)}`);
+    planRow([venueKey(venue), `${VENUES[venue]} 买 ${outcome}${at}`], price == null ? "—" : `${cents(price)} + 手续费 ${cents(fee, 3)}`);
   parts.plan.replaceChildren(
     legRow(yesVenue, yesName, direction.yes_price, direction.yes_fee),
     legRow(noVenue, noName, direction.no_price, direction.no_fee),
-    row("到期兑付（两份必有一份赢）", "100¢"),
-    row("每份净价差", h("span", { class: direction.net > 0 ? "pos" : "" }, signedCents(direction.net)), "total"),
+    planRow("到期兑付（两份必有一份赢）", "100¢"),
+    planRow("每份净价差", h("span", { class: direction.net > 0 ? "pos" : "" }, signedCents(direction.net)), "total"),
     ...(locked
       ? [
-          row("沿盘口可成交", `${count(fill.shares, 1)} 份`),
-          row("平均成交价", `${yesName} ${cents(fill.avg_yes)} · ${noName} ${cents(fill.avg_no)}`),
-          row("需要本金（含手续费）", usd(fill.cost)),
-          row("可锁定利润", h("span", { class: "pos" }, usd(fill.profit))),
-          row("收益率 / 年化", `${pct(fill.roi)} / ${pct(fill.apy)}`),
+          planRow("沿盘口可成交", `${count(fill.shares, 1)} 份`),
+          planRow("平均成交价", `${yesName} ${cents(fill.avg_yes)} · ${noName} ${cents(fill.avg_no)}`),
+          planRow("需要本金（含手续费）", usd(fill.cost)),
+          planRow("可锁定利润", h("span", { class: "pos" }, usd(fill.profit))),
+          planRow("收益率 / 年化", `${pct(fill.roi)} / ${pct(fill.apy)}`),
         ]
       : []),
   );
   renderCurve(parts, direction, { yesVenue, noVenue, yesName, noName });
+  renderBuy(parts);
   parts.books.replaceChildren(...["predict", "poly"].map((venue) => bookLadder(venue, books[venue], names[venue][0])));
   renderEdgeHistory(parts, history);
 
@@ -308,7 +385,7 @@ function renderPair() {
     fact("分类", GROUPS[pair.group] ?? pair.group),
     fact("到期（Polymarket 标注）", pair.end ? `${dateTime(pair.end)}（${daysLeft(pair.days)}）` : "未标注"),
     ...(info.game_start ? [fact("开赛时间（Polymarket 标注）", `${dateTime(info.game_start)}${pair.in_play ? "，已开赛" : ""}`)] : []),
-    fact("Predict 吃单费", `${info.predict_fee_bps / 100}% × min(p, 1 − p)`),
+    fact("Predict 吃单费", `${info.predict_fee_bps / 100}% × min(p, 1 − p)${info.predict_fee_known ? "" : "（Predict 没给出，按此估算）"}`),
     fact("Polymarket 吃单费", info.poly_fee_type ? `${polyFee}（${info.poly_fee_type}）` : polyFee),
     // The venues' own names, untranslated: this is what to check before trading.
     fact("结果对应", `${info.predict_outcomes[0]} ↔ ${info.poly_outcomes[0]}，${info.predict_outcomes[1]} ↔ ${info.poly_outcomes[1]}`),
@@ -435,12 +512,239 @@ function renderEdgeHistory(parts, history) {
   parts.edgeTable.open = open;
 }
 
+// ── buying one outcome outright ────────────────────────────────────────────
+
+const planRow = (label, value, cls) => h("div", { class: cls ? `plan-row ${cls}` : "plan-row" }, h("span", null, label), h("b", null, value));
+
+/**
+ * Buys from a ladder of offers, best first, until `budget` USD is spent or the
+ * next level costs more than `maxUnit` a share all in; with neither, takes
+ * everything. Each level is `[price, all-in cost of a share kept, shares kept]`.
+ * The same walk as the server's.
+ */
+function walkBuy(ladder, budget, maxUnit) {
+  const bought = { shares: 0, cost: 0, worst: null, levels: 0 };
+  for (const [price, unit, kept] of ladder) {
+    if (!(unit > 0 && kept > 0) || (maxUnit != null && unit > maxUnit + 1e-9)) break;
+    const left = budget == null ? Infinity : budget - bought.cost;
+    if (left <= 1e-9) break;
+    const take = Math.min(kept, left / unit);
+    if (take <= 1e-9) continue;
+    bought.shares += take;
+    bought.cost += take * unit;
+    bought.worst = price;
+    bought.levels += 1;
+  }
+  bought.avg = bought.shares > 1e-9 ? bought.cost / bought.shares : null;
+  return bought;
+}
+
+/** One outcome bought outright for the drawer's settings: `null` when Predict offers none of it. */
+function buyQuote(outcome, { budget, anchor, minDiscount }, days) {
+  const ladder = outcome.ladder;
+  if (!ladder.length) return null;
+  const [best, bestUnit] = ladder[0];
+  // Without a budget, the best offer alone.
+  const bought = walkBuy(budget > 0 ? ladder : ladder.slice(0, 1), budget > 0 ? budget : null, null);
+  const avg = bought.avg ?? bestUnit;
+  const reference = outcome.poly[anchor] ?? null;
+  const discount = reference == null ? null : reference - avg;
+  const roi = discount == null ? null : discount / avg;
+  return {
+    best,
+    bestUnit,
+    bought,
+    avg,
+    reference,
+    discount,
+    roi,
+    apy: roi == null || days == null ? null : (roi * 365) / Math.max(days, 1),
+    // Half a cent short is spent in full: sizes come rounded.
+    filled: !(budget > 0) || bought.cost + 0.005 >= budget,
+    room: reference == null ? null : walkBuy(ladder, null, reference - Math.max(minDiscount, 0)),
+  };
+}
+
+/** The controls and sections of the outright-buy sums, built once per market. */
+function buyParts() {
+  const settings = drawer.buy;
+  const budget = h("input", { type: "number", min: "0", step: "50", inputmode: "decimal", placeholder: "100", value: String(settings.budget), "aria-label": "预算（美元）" });
+  const anchor = h(
+    "select",
+    { "aria-label": "参考价" },
+    Object.entries(ANCHORS).map(([value, label]) => h("option", { value, selected: value === settings.anchor }, `Poly ${label}`)),
+  );
+  const redraw = () => {
+    if (drawer.parts && drawer.detail?.buy) renderBuy(drawer.parts);
+  };
+  budget.addEventListener("input", () => {
+    const value = Number.parseFloat(budget.value);
+    settings.budget = Number.isFinite(value) && value >= 0 ? value : 100;
+    redraw();
+  });
+  anchor.addEventListener("change", () => {
+    settings.anchor = anchor.value;
+    redraw();
+  });
+  const parts = {
+    buyOutcomes: h("div", { class: "seg", role: "group", "aria-label": "买哪个结果" }),
+    buyVerdict: h("div", { class: "verdict" }),
+    buyPlan: h("div", { class: "plan" }),
+    buyNotes: h("div", { class: "buy-notes" }),
+    buyLadder: h("div", { class: "buy-ladder" }),
+  };
+  parts.buyCard = card(
+    "单边买入试算",
+    "只在 Predict 买一个结果、不对冲：按 Predict 实时盘口逐档吃单，和 Polymarket 上同一个结果的价格比。改预算和参考价会立刻重算。",
+    h(
+      "div",
+      { class: "calc" },
+      parts.buyOutcomes,
+      h("label", { class: "field" }, "预算 $", budget),
+      h("label", { class: "field" }, "参考价", anchor),
+    ),
+    parts.buyVerdict,
+    parts.buyPlan,
+    parts.buyNotes,
+    parts.buyLadder,
+  );
+  return parts;
+}
+
+/** Fills in the outright-buy sums from the books on show and the drawer's settings. */
+function renderBuy(parts) {
+  const { pair, info, buy } = drawer.detail;
+  const settings = drawer.buy;
+  const names = outcomesOf(pair, "predict");
+  const quotes = buy.outcomes.map((outcome) => buyQuote(outcome, settings, pair.days));
+  // Unless asked for one, the outcome with the larger discount.
+  if (!settings.outcome) {
+    const discount = (i) => quotes[i]?.discount ?? -Infinity;
+    settings.outcome = discount(1) > discount(0) ? "second" : "first";
+  }
+  const index = settings.outcome === "second" ? 1 : 0;
+  parts.buyOutcomes.replaceChildren(
+    ...buy.outcomes.map((outcome, i) => {
+      const pick = () => {
+        settings.outcome = outcome.outcome;
+        renderBuy(parts);
+      };
+      const discount = quotes[i]?.discount;
+      return h("button", { type: "button", "aria-pressed": String(i === index), onclick: pick }, `买「${names[i]}」`, discount == null ? null : h("small", null, ` ${signedCents(discount)}`));
+    }),
+  );
+
+  const q = quotes[index];
+  const outcome = buy.outcomes[index];
+  const name = names[index];
+  const polyName = outcomesOf(pair, "poly")[index];
+  const anchorName = `Polymarket ${ANCHORS[settings.anchor]}`;
+  const budget = settings.budget > 0 ? settings.budget : null;
+  const quoted = `「${name}」`;
+  const good = q?.discount != null && q.discount > 0;
+  parts.buyVerdict.className = good ? "verdict good" : "verdict";
+  parts.buyVerdict.replaceChildren(
+    !q
+      ? `✕ Predict 上现在没有人卖${quoted}`
+      : q.reference == null
+        ? `✕ Polymarket 上「${polyName}」现在没有${ANCHORS[settings.anchor]}，没法比较`
+        : good
+          ? `✓ 在 Predict 买${quoted}：${budget ? `${usd(q.bought.cost)} 买到 ${count(q.bought.shares, 1)} 份` : `第一档 ${count(q.bought.shares, 1)} 份`}，含费均价 ${cents(q.avg)}，比 ${anchorName} ${cents(q.reference)} 便宜 ${cents(q.discount)}（${pct(q.roi)}${q.apy == null ? "" : `，年化 ${pct(q.apy)}`}）`
+          : `✕ 在 Predict 买${quoted}含费均价 ${cents(q.avg)}，比 ${anchorName} ${cents(q.reference)} ${q.discount < 0 ? `贵 ${cents(-q.discount)}` : "一样"}`,
+  );
+  if (!q) {
+    parts.buyPlan.replaceChildren();
+    parts.buyLadder.replaceChildren();
+  } else {
+    const poly = outcome.poly;
+    const fee = `含手续费 ${info.predict_fee_bps / 100}% × min(p, 1 − p)${info.predict_fee_known ? "" : "（费率按 2% 估算）"}`;
+    const rows = [
+      planRow([venueKey("predict"), `Predict ${quoted}卖一`], `${cents(q.best)} · 到手 ${count(outcome.ladder[0][2], 1)} 份`),
+      planRow(fee, `每份 ${cents(q.bestUnit, 3)}`),
+    ];
+    if (budget) {
+      const reach = q.bought.levels > 1 ? `吃 ${q.bought.levels} 档，最高 ${cents(q.bought.worst)}` : "第一档就够";
+      rows.push(planRow(`预算 ${usdCompact(budget)}`, q.filled ? reach : `盘口只够 ${usd(q.bought.cost)}（${reach}）`));
+    }
+    rows.push(
+      planRow("到手份数 / 花费", `${count(q.bought.shares, 2)} 份 / ${usd(q.bought.cost)}`),
+      planRow("含费均价", cents(q.avg, 3)),
+      planRow([venueKey("poly"), `Polymarket「${polyName}」`], `买一 ${cents(poly.bid)} / 卖一 ${cents(poly.ask)}${poly.width == null ? "" : `（价差 ${cents(poly.width)}）`}`),
+      planRow(`参考价（${ANCHORS[settings.anchor]}）`, cents(q.reference)),
+      planRow("每份折价", h("span", { class: good ? "pos" : "" }, signedCents(q.discount)), "total"),
+    );
+    if (q.discount != null) {
+      rows.push(
+        planRow("按参考价折算", `${q.discount >= 0 ? "便宜" : "多花"} ${usd(Math.abs(q.discount * q.bought.shares))}，折价率 ${pct(q.roi)}`),
+        planRow(`每份至少便宜 ${cents(Math.max(settings.minDiscount, 0))} 时最多可买`, `${usd(q.room.cost)} · ${count(q.room.shares)} 份`),
+      );
+    }
+    // Nothing is hedged: what the position comes to depends on the outcome.
+    rows.push(planRow(`结算时：${quoted}成立 / 不成立`, `+${usd(q.bought.shares - q.bought.cost)} / −${usd(q.bought.cost)}`));
+    parts.buyPlan.replaceChildren(...rows);
+    renderBuyLadder(parts, outcome.ladder, q, budget);
+  }
+
+  // Where to buy it, and what to check first.
+  const label = predictLabelOf(pair);
+  const notes = [
+    h(
+      "p",
+      null,
+      h("a", { class: "venue-link", href: venueUrl(pair, "predict"), target: "_blank", rel: "noopener noreferrer" }, venueKey("predict"), "去 Predict 下单 ↗"),
+      ` 打开的是事件页${label ? `，找到「${label}」这一行` : ""}，买「${name === info.predict_outcomes[index] ? name : `${name}（${info.predict_outcomes[index]}）`}」。`,
+    ),
+  ];
+  if (pair.by_index) {
+    notes.push(h("p", { class: "warn-text" }, `⚠ 两边结果名称写法不同，只能按顺序对应：Predict「${info.predict_outcomes[index]}」↔ Polymarket「${info.poly_outcomes[index]}」。下单前先确认是同一个结果，买反了就是反向押注。`));
+  }
+  if (pair.resolving) notes.push(h("p", { class: "warn-text" }, "⚠ 这个市场已有结果被提议、在结算流程中，价格多半已经在反映结果。"));
+  if (pair.days != null && pair.days < 0) notes.push(h("p", { class: "warn-text" }, "⚠ 已过 Polymarket 标注的到期日，等待结算。"));
+  parts.buyNotes.replaceChildren(...notes);
+}
+
+/** The outcome's offers on Predict, level by level, with what the budget takes from each. */
+function renderBuyLadder(parts, ladder, q, budget) {
+  let spent = 0;
+  let shares = 0;
+  const rows = ladder.slice(0, BOOK_LEVELS).map(([price, unit, kept]) => {
+    const take = budget == null ? 0 : Math.max(0, Math.min(kept, (budget - spent) / unit));
+    spent += kept * unit;
+    shares += kept;
+    const margin = q.reference == null ? null : q.reference - unit;
+    return h(
+      "tr",
+      { class: take > 1e-9 ? "in-budget" : null },
+      h("td", null, cents(price)),
+      h("td", null, cents(unit, 3)),
+      h("td", null, count(kept, kept < 100 ? 1 : 0)),
+      h("td", null, count(shares, shares < 100 ? 1 : 0)),
+      h("td", null, usd(spent)),
+      h("td", { class: margin != null && margin > 0 ? "pos" : null }, signedCents(margin)),
+    );
+  });
+  parts.buyLadder.replaceChildren(
+    h(
+      "table",
+      { class: "ladder" },
+      h(
+        "thead",
+        null,
+        h("tr", null, ["卖价", "含费每份", "到手份数", "累计份数", "累计花费", "比参考价"].map((head) => h("th", { scope: "col" }, head))),
+      ),
+      h("tbody", null, rows),
+    ),
+    budget ? h("p", { class: "muted ladder-note" }, "底色标出的几档是这笔预算会吃到的。") : null,
+  );
+}
+
 // ── a Predict-only market ──────────────────────────────────────────────────
 
 function soloParts() {
   if (drawer.parts) return drawer.parts;
-  const parts = { ...historyParts(), quotes: h("div", { class: "quotes single" }), books: h("div", { class: "books single" }) };
+  const parts = { ...historyParts(), freshness: h("p", { class: "freshness", role: "status" }), quotes: h("div", { class: "quotes single" }), books: h("div", { class: "books single" }) };
   $("#drawer-body").replaceChildren(
+    parts.freshness,
     parts.quotes,
     card("盘口", "按第一个结果计价；买另一个结果的价格 = 1 − 这里的买价。", parts.books),
     card("价格走势", "Predict 的历史接口只精确到 1%。", parts.ranges, parts.series, parts.seriesTable),
@@ -461,7 +765,7 @@ function renderSolo() {
     fact("分类", GROUPS[market.group] ?? market.group),
     fact("两个结果", `${first} / ${second}`),
     fact("买卖价差", cents(market.width)),
-    fact("吃单费", `${info.fee_bps / 100}% × min(p, 1 − p)`),
+    fact("吃单费", `${info.fee_bps / 100}% × min(p, 1 − p)${info.fee_known === false ? "（Predict 没给出，按此估算）" : ""}`),
     fact("24h 成交 / 流动性", `${usdWhole(market.predict.volume24h)} / ${usdWhole(market.predict.liquidity)}`),
     ...rewardFacts(market, "积分"),
     fact("价格精度", `${info.precision} 位小数`),
@@ -528,6 +832,10 @@ async function loadSeries() {
   const markers = marks.map((m) => ({ x: m.at, y: m.price, color: `var(--${m.venue})`, className: "fill-mark", title: m.title }));
   // One series needs no legend: the card's title already names it.
   const legend = paired ? series.map((s) => h("span", null, h("i", { class: "key line", style: { background: s.color } }), s.name)) : [];
+  // One venue may fail to answer; the other's history still shows.
+  for (const [venue, reason] of Object.entries(body.errors ?? {})) {
+    if (reason) legend.push(h("span", { class: "warn-text", title: reason }, `⚠ ${VENUES[venue]} 的历史价格这次没读到`));
+  }
   if (drawer.marks?.length) {
     legend.push(h("span", null, h("i", { class: "key ring" }), `这个地址的成交 ${count(marks.length)} 笔${outside ? `（另有 ${count(outside)} 笔不在这个时间范围）` : ""}`));
   }

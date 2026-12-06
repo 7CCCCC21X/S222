@@ -365,7 +365,7 @@ async fn clob_prices(State(venues): State<Arc<Venues>>, Json(body): Json<Vec<Val
     venues.price_calls.fetch_add(1, Ordering::SeqCst);
     let failing = venues
         .price_failures
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
             left.checked_sub(1)
         });
     if failing.is_ok() {
@@ -1083,6 +1083,9 @@ async fn quotes_for_a_size_look_past_small_orders() {
     );
     assert_eq!(pairs("min_shares=250&crossed=1").await["total"], 0);
     assert_eq!(pairs("crossed=1").await["total"], 1);
+    // The first pair's mids are 31c and 36.5c apart, which binary makes 0.054999…:
+    // a bound of 5.5c still lets it through.
+    assert_eq!(pairs("min_gap=0.055").await["total"], 1);
     // The break-even prices of a maker follow: hedging 250 shares means selling down to 34.
     assert!(
         first["hedge"]["bid_max"].as_f64().unwrap()
@@ -1160,6 +1163,207 @@ async fn quotes_for_a_size_look_past_small_orders() {
     assert_eq!(
         pairs("min_shares=abc").await["rows"][0]["predict"]["ask"].as_f64(),
         Some(0.32)
+    );
+}
+
+#[tokio::test]
+async fn outcomes_cheaper_on_predict_are_listed_for_buying_outright() {
+    let (_venues, config) = start_venues(Some(KEY)).await;
+    let app = App::new(config);
+    app.run_once().await.unwrap();
+    let api = serve(crate::api::router(app.clone())).await;
+    let buys = async |query: &str| get_json(&format!("{api}/api/buys?{query}")).await.1;
+
+    // The first pair's YES is offered at 32 cents on Predict, 32.65 a share kept
+    // after the fee; Polymarket offers it at 37. Its NO costs 70.6 on Predict and
+    // 64 on Polymarket: dearer, so not listed. The second pair is dearer either way.
+    let plain = buys("").await;
+    assert_eq!(
+        (plain["total"].as_u64(), plain["listed"].as_u64()),
+        (Some(1), Some(1))
+    );
+    assert_eq!(
+        (plain["budget"].as_f64(), plain["anchor"].as_str()),
+        (Some(100.0), Some("ask"))
+    );
+    let row = &plain["rows"][0];
+    assert_eq!(
+        (row["id"].as_u64(), row["outcome"].as_str()),
+        (Some(1), Some("first"))
+    );
+    assert_eq!(row["outcomes"]["predict"], json!(["Yes", "No"]));
+    assert_eq!(
+        (
+            row["predict"]["ask"].as_f64(),
+            row["predict"]["bid"].as_f64()
+        ),
+        (Some(0.32), Some(0.30))
+    );
+    assert_eq!(
+        (row["poly"]["bid"].as_f64(), row["poly"]["ask"].as_f64()),
+        (Some(0.36), Some(0.37))
+    );
+    assert_eq!(row["fee_known"], true);
+    // $100 takes all 196 shares kept at 32c ($64), then $36 worth at 35c.
+    let quote = &row["quote"];
+    assert_eq!(quote["best"].as_f64(), Some(0.32));
+    close(&quote["best_unit"], 0.32 / 0.98, 1e-6);
+    close(&quote["cost"], 100.0, 1e-6);
+    close(&quote["shares"], 196.0 + 36.0 / (0.35 / 0.98), 0.01);
+    let avg = 100.0 / (196.0 + 36.0 / (0.35 / 0.98));
+    close(&quote["avg"], avg, 1e-6);
+    assert_eq!(
+        (
+            quote["levels"].as_u64(),
+            quote["worst"].as_f64(),
+            quote["filled"].as_bool()
+        ),
+        (Some(2), Some(0.35), Some(true))
+    );
+    close(&quote["reference"], 0.37, 1e-9);
+    close(&quote["discount"], 0.37 - avg, 1e-5);
+    close(&quote["roi"], (0.37 - avg) / avg, 1e-5);
+    // Every share in the book costs less than 37c kept: all of it could be had.
+    close(&quote["room"]["cost"], 0.32 * 200.0 + 0.35 * 300.0, 0.01);
+    // The scan read this pair's full books, since it crosses.
+    assert_eq!(row["depth_at"], plain["at"]);
+    let summary = &plain["summary"];
+    assert_eq!(
+        (
+            summary["matching"].as_u64(),
+            summary["short"].as_u64(),
+            summary["hidden_by_index"].as_u64()
+        ),
+        (Some(1), Some(0), Some(0))
+    );
+    close(&summary["best_discount"], 0.37 - avg, 1e-5);
+
+    // Without a budget only the best offer counts.
+    let top = buys("budget=0").await;
+    assert_eq!(top["budget"], Value::Null);
+    close(
+        &top["rows"][0]["quote"]["discount"],
+        0.37 - 0.32 / 0.98,
+        1e-5,
+    );
+    close(&top["rows"][0]["quote"]["shares"], 196.0, 1e-6);
+    // Measured against Polymarket's mid price or its bid, the discount shrinks.
+    close(
+        &buys("anchor=mid").await["rows"][0]["quote"]["discount"],
+        0.365 - avg,
+        1e-5,
+    );
+    close(
+        &buys("anchor=bid").await["rows"][0]["quote"]["discount"],
+        0.36 - avg,
+        1e-5,
+    );
+    // Polymarket's prices for a size: 250 shares can only be sold down to 34c there.
+    close(
+        &buys("anchor=bid&min_shares=250").await["rows"][0]["quote"]["reference"],
+        0.34,
+        1e-9,
+    );
+    assert_eq!(buys("outcome=second").await["total"], 0);
+    assert_eq!(buys("outcome=first").await["total"], 1);
+
+    // A least discount of 4c rules out the $100 buy but not the best offer alone,
+    // and only the shares at 32c are that far under 37c.
+    assert_eq!(buys("min_discount=0.04").await["total"], 0);
+    let deep = buys("min_discount=0.04&budget=0").await;
+    close(&deep["rows"][0]["quote"]["room"]["cost"], 64.0, 0.01);
+    // Below zero to see what nearly pays: the second pair, a fixture, both ways.
+    // Its Predict book has not been read past the top, so $100 is not spent.
+    let near = buys("min_discount=-0.02").await;
+    assert_eq!(near["total"], 3);
+    let second: Vec<&Value> = near["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["id"] == 2)
+        .collect();
+    assert_eq!(second.len(), 2);
+    assert!(
+        second.iter().all(|r| r["quote"]["filled"] == false
+            && r["depth_at"].is_null()
+            && r["match"] == true)
+    );
+    assert_eq!(near["summary"]["short"], 2);
+    assert_eq!(
+        buys("min_discount=-0.02&matches=none").await["summary"]["hidden_matches"],
+        2
+    );
+    assert_eq!(buys("min_discount=-0.02&outcome=second").await["total"], 1);
+
+    // The other bounds.
+    assert_eq!(buys("max_poly_width=0.005").await["total"], 0);
+    // Polymarket's spread is 37 - 36, which comes out a hair over 0.01 in binary.
+    assert_eq!(buys("max_poly_width=0.01").await["total"], 1);
+    assert_eq!(buys("min_room=170").await["total"], 0);
+    assert_eq!(buys("min_room=150").await["total"], 1);
+    assert_eq!(buys("max_price=0.3").await["total"], 0);
+    assert_eq!(buys("min_price=0.3&max_price=0.4").await["total"], 1);
+    assert_eq!(buys("min_poly_volume=1000").await["total"], 0);
+    assert_eq!(buys("min_apy=10").await["total"], 0);
+    assert_eq!(buys("max_days=30").await["total"], 0);
+    let found = buys("q=first").await;
+    assert_eq!(
+        (found["found"].as_u64(), found["listed"].as_u64()),
+        (Some(1), Some(1))
+    );
+    let sorted = buys("min_discount=-0.02&sort=avg&order=asc").await;
+    let avgs: Vec<f64> = sorted["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["quote"]["avg"].as_f64().unwrap())
+        .collect();
+    assert!(avgs.windows(2).all(|w| w[0] <= w[1]), "{avgs:?}");
+
+    // A sweep reads the second pair's books too: its NO is now walked past the top.
+    crate::depth::sweep_once(&app).await;
+    let near = buys("min_discount=-0.02&outcome=second").await;
+    assert!(near["rows"][0]["depth_at"].is_i64());
+
+    // The pair's own page prices both outcomes from its live books, for the same
+    // budget and measure, with each outcome's ladder to price any other budget.
+    let (_, detail) = get_json(&format!("{api}/api/pairs/1?budget=100&anchor=ask")).await;
+    let buy = &detail["buy"];
+    assert_eq!(
+        (
+            buy["anchor"].as_str(),
+            buy["budget"].as_f64(),
+            buy["fee_known"].as_bool()
+        ),
+        (Some("ask"), Some(100.0), Some(true))
+    );
+    let yes = &buy["outcomes"][0];
+    assert_eq!(yes["outcome"], "first");
+    close(&yes["quote"]["discount"], 0.37 - avg, 1e-5);
+    assert_eq!(yes["ladder"][0], json!([0.32, 0.326531, 196.0]));
+    assert_eq!(
+        (yes["poly"]["bid"].as_f64(), yes["poly"]["ask"].as_f64()),
+        (Some(0.36), Some(0.37))
+    );
+    let no = &buy["outcomes"][1];
+    assert_eq!(
+        (no["outcome"].as_str(), no["poly"]["ask"].as_f64()),
+        (Some("second"), Some(0.64))
+    );
+    assert!(no["quote"]["discount"].as_f64().unwrap() < 0.0);
+    // When the books were read, for the page to say how old its prices are.
+    assert!(detail["at"].as_i64().unwrap() <= detail["now"].as_i64().unwrap());
+    assert_eq!(detail["info"]["predict_fee_known"], true);
+    // The books are kept a moment; what is made of them follows each request.
+    // A size just under and just over the 200 offered at 32c are told apart.
+    let (_, under) = get_json(&format!("{api}/api/pairs/1?min_shares=199.9")).await;
+    let (_, over) = get_json(&format!("{api}/api/pairs/1?min_shares=200.1")).await;
+    assert_eq!(
+        (
+            under["pair"]["predict"]["ask"].as_f64(),
+            over["pair"]["predict"]["ask"].as_f64()
+        ),
+        (Some(0.32), Some(0.35))
     );
 }
 

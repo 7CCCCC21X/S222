@@ -267,7 +267,8 @@ export class SeriesChart {
       return;
     }
 
-    const labelled = o.series.filter((s) => s.endLabel);
+    // A series with no points has no end to label (one venue's history can fail to load).
+    const labelled = o.series.filter((s) => s.endLabel && s.points.length);
     const plot = { left: o.marginLeft ?? 46, right: width - (labelled.length ? 84 : 14), top: 12, bottom: height - 26 };
     const [x0, x1] = o.xDomain ?? [Math.min(...all.map((p) => p[0])), Math.max(...all.map((p) => p[0]))];
     // Markers inside the window widen the range too, so that none falls off the plot.

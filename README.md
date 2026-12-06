@@ -41,12 +41,12 @@ Polymarket `POST /prices`（一次 250 个 token）。1.2 万对市场一轮约 
 
 ## 页面上有什么
 
-- **四种视图**：吃单套利（按可锁定利润 / 年化排序）、挂单对冲（保本价、挂单空间）、中间价差，以及 **Predict 独立**（只在 Predict 上有、Polymarket 没有对应的市场）。每个视图都有可排序的「积分 PP/时」一列。
+- **五种视图**：吃单套利（按可锁定利润 / 年化排序）、**单边买入**（同一个结果在 Predict 含费买入比 Polymarket 便宜多少，见下文）、挂单对冲（保本价、挂单空间）、中间价差，以及 **Predict 独立**（只在 Predict 上有、Polymarket 没有对应的市场）。套利类视图都有可排序的「积分 PP/时」一列。
 - **地址回溯**：粘贴一个钱包地址，列出它最近在两边成交过的市场，逐笔对照我们当时有没有记录到价差（见下文）。
 - **筛选**：搜索、分类、比赛盘、到期范围、只看积分已激活、每小时积分下限、最小份额（过滤灰尘单）、利润 / 年化 / 成交额等下限。筛选条件保存在网址里，可以直接收藏或分享。
 - **概览卡片**：符合当前筛选的市场数、可锁定的机会数、利润合计、需占用本金、最高年化。卡片、图和列表说的是同一批市场。
 - **价差分布图**：每个点是一个市场，横轴 Polymarket 价格、纵轴 Predict 比它贵多少；扣费后仍可套利的点高亮，悬停看数值，点击看详情。
-- **市场详情**：两个方向的逐项拆解、逐档成交曲线（两条线之间的面积就是利润）、两边实时盘口、两边历史价格、这个机会持续了多久，以及直达两个平台的链接。
+- **市场详情**：两个方向的逐项拆解、逐档成交曲线（两条线之间的面积就是利润）、**单边买入试算**（换预算、换参考价立刻重算）、两边实时盘口、两边历史价格、这个机会持续了多久，以及直达两个平台的链接。详情每 5 秒重读一次盘口，顶上写着盘口是几秒前读的；刷新失败或超过 20 秒没更新会标「报价已过期」，不会悄悄留着旧价格。
 - **中文标题**：右上角切换「中文 / EN」，选择记在浏览器里。
 
 ### 过滤比赛盘，优先看远期市场
@@ -61,6 +61,38 @@ Polymarket `POST /prices`（一次 250 个 token）。1.2 万对市场一轮约 
 | 到期 | 不限 / 7 天以上 / 30 天以上 / 90 天以上 / 7 天以内 / 自定义起止天数 | 不限 |
 
 写这段时，1.27 万对市场在隐藏比赛盘后剩约 2,800 对。想看回全部，把「比赛盘」改成「全部显示」即可。
+
+### 单边买入：Predict 比 Polymarket 便宜的结果
+
+只在 Predict 买一个结果、不在 Polymarket 对冲。比如 Polymarket 上某市场 No 的卖一是 70¢，Predict 上 No 卖一 67¢，
+加上 2% 吃单费（`2% × min(p, 1 − p)`，从到手份数里扣）后每份实际约 67.67¢，就比 Polymarket 便宜 2.33¢。
+
+| 列 | 含义 |
+| --- | --- |
+| 买什么 | Predict 上要买的那个结果；多个市场共用一个事件页时，写出页面上那一行的名字 |
+| Predict 含费均价 | 按预算从最便宜的卖单逐档吃起，到手每份的平均成本（含手续费）；下面写卖一或吃到第几档 |
+| 可买份数 | 预算买到的份数；盘口不够预算时标「盘口只够 $…」 |
+| Polymarket | 同一个结果在 Polymarket 的买一 / 卖一、价差和 24 小时成交额 |
+| 折价 | 参考价 − 含费均价，即每份便宜多少 |
+| 折价率 | 折价 ÷ 含费均价，相当于「Polymarket 的价格是对的」时的预期收益；下面是按到期日折算的年化 |
+| 折价内可买 | 每一份折价都不低于设定值时，最多能买多少钱 |
+| 报价时间 | 第一档是几秒前扫到的；按预算往深处吃的那几档盘口是什么时候读的 |
+
+| 选项 | 默认 | 说明 |
+| --- | --- | --- |
+| 预算 | $100 | 每个结果打算花多少钱；填 0 只看第一档 |
+| 参考价 | Poly 卖一 | 卖一 = 在 Polymarket 买同样的东西要多少钱；中间价；买一 = 在 Polymarket 立刻能卖多少钱（最严格） |
+| 结果 | 两个都看 | 只买 Yes（第一个结果）/ 只买 No（第二个结果） |
+| 折价 ≥ | 只要更便宜 | 填负数可以看「差一点就便宜」的 |
+| Poly 价差 ≤ | 3¢ | Polymarket 买卖价差越宽，它的价格越说明不了结果值多少 |
+| 价格区间、折价内可买 ≥、Poly 24h ≥、年化 ≥ | 不限 | |
+| 包含按顺序对齐的市场 | 否 | 两边结果名称写法不同、只能按顺序对应的市场默认隐藏，免得买反 |
+
+扫描每 15 秒拿一次两边的第一档；Predict 第一档比 Polymarket 中间价便宜得最多的 60 个市场，每轮还会读完整盘口，
+所以排在前面的行按预算吃单用的也是最新盘口，其余的用后台定期读取的盘口（「报价时间」里写着）。点开一行会重读两边实时盘口，
+可以换预算、换参考价重新试算，并列出逐档的含费单价和累计花费，以及去 Predict 下单时要找哪一行、买哪个结果。
+
+**这不是套利**：没有对冲，结果不成立就亏掉本金；折价只说明比 Polymarket 的报价便宜，Polymarket 的价格本身也可能是错的。
 
 ### Predict 独立市场
 
@@ -246,7 +278,8 @@ docker run --rm -p 8080:8080 -e PREDICT_API_KEY=你的Key spread-radar
 | --- | --- |
 | `GET /api/status` | 扫描状态、目录规模、全局汇总、已翻译的市场数 |
 | `GET /api/pairs` | 配对市场列表，返回符合条件的行和它们的汇总。参数：`sort`（`profit` `net` `roi` `apy` `cost` `gap` `maker` `days` `predict_volume` `poly_liquidity` `reward`）、`order`、`limit`、`offset`、`q`、`groups`、`matches`（`all` `pregame` `none`，默认 `all`）、`min_days`、`max_days`、`min_profit`、`min_net`、`min_apy`、`min_maker`、`max_width`、`min_predict_volume`、`min_poly_liquidity`、`rewarded`、`min_reward`、`min_shares`、`crossed`、`two_sided`、`resolving`、`points`、`lang` |
-| `GET /api/pairs/{id}` | 单个市场：两边实时盘口、两个方向的逐档成交结果（`id` 为 Predict 市场 ID） |
+| `GET /api/pairs/{id}` | 单个市场：两边实时盘口、两个方向的逐档成交结果、两个结果各自单边买入的逐档价格（`id` 为 Predict 市场 ID）。参数：`min_shares`、`budget`、`anchor`、`min_discount` |
+| `GET /api/buys` | 单边买入列表：在 Predict 含费买入比 Polymarket 便宜的结果，一个市场的两个结果各占一行。参数：`budget`（美元，默认 100，`0` 只看第一档）、`anchor`（`ask` `mid` `bid`，默认 `ask`）、`outcome`（`first` `second`）、`min_discount`（美元/份，默认只要大于 0）、`min_apy`、`min_room`、`min_price`、`max_price`、`max_poly_width`、`max_predict_width`、`min_poly_volume`、`min_predict_volume`、`min_days`、`max_days`、`matches`、`resolving`、`by_index`、`min_shares`、`sort`（`discount` `roi` `apy` `value` `room` `avg` `days` `poly_width` `poly_volume` `predict_volume`）、`order`、`limit`、`offset`、`q`、`groups`、`lang` |
 | `GET /api/pairs/{id}/series?range=1d\|1w\|1m` | 两边各自的历史价格 |
 | `GET /api/solo` | Predict 独立市场列表。参数：`sort`（`predict_volume` `predict_liquidity` `reward` `width` `mid`）、`order`、`limit`、`offset`、`q`、`groups`、`min_predict_volume`、`max_width`、`rewarded`、`min_reward`、`min_shares`、`two_sided`、`rounds`、`resolving`、`lang` |
 | `GET /api/solo/{id}` | 单个独立市场的实时盘口 |
@@ -276,6 +309,7 @@ docker run --rm -p 8080:8080 -e PREDICT_API_KEY=你的Key spread-radar
 
 ```
 src/arb.rs         纯计算：手续费、双向净价差、逐档吃单、保本价、结果对齐
+src/buy.rs         单边买入：按预算吃单、和 Polymarket 同一结果的参考价比折价
 src/predict.rs     Predict REST 客户端（目录、报价、盘口、历史、翻译）
 src/polymarket.rs  Polymarket Gamma + CLOB 客户端
 src/http.rs        公用 HTTP：重试、限流门、容错解析
@@ -299,6 +333,8 @@ web/               仪表盘（原生 JS，无构建步骤，编译进二进制�
 - **资金占用。** 本金分别锁在 BNB Chain（USDT）和 Polygon（USDC）上直到结算，很多机会绝对利润不小但年化很低，所以列表里同时给出了年化。
 - **没算进去的成本。** 最小下单量、gas、跨链与出入金、USDT/USDC 汇差都没有计入。
 - **到期日取自 Polymarket 标注**，实际结算可能更早或更晚，年化只是估算。过了到期日还在交易的市场显示为「待结算」。
+- **单边买入没有对冲。** 「折价」是相对 Polymarket 报价算的，结果不成立照样亏掉本金；Polymarket 价差宽、成交少的时候，它的价格本身就不太可靠。
+- **结算中的市场默认隐藏**：Predict 上结果被提议或争议中，或者 Polymarket 上 UMA 已有提议或争议（`umaResolutionStatus`），都算结算中。
 - **中文标题是 Predict 的机器翻译**，个别措辞会有出入，下单前以英文原文和平台上的规则为准。
 - **机会记录看的是第一档扣费后的价差**，扫描间隔 15 秒：只存在几秒钟就被吃掉的机会可能记不到；套利者用挂单做的（在 Predict 挂单、成交后去 Polymarket 对冲），
   第一档未必有价差，这类成交多半显示「没记录到」，这时看它的「每对成本」更能说明问题。

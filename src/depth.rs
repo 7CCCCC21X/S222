@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::arb::{Book, Top};
+use crate::arb::{Book, Level, Top};
 use crate::model::Snapshot;
 use crate::scanner::App;
 
@@ -96,14 +96,47 @@ impl Depths {
         (self.predict.len(), self.wanted)
     }
 
-    /// The quote of a market for `shares` at once on one venue.
+    /// A market's book on one venue as best known now, and when the kept book
+    /// behind its top was read, where there is a recent one.
     ///
-    /// `fresh` is its top of book from the latest scan, which is newer than any
-    /// book kept here. Where that alone holds enough shares it is the answer.
-    /// Otherwise the kept book says how deep one has to go, and the fresh top
-    /// bounds the result: a price cannot be better than the best one resting
-    /// now. A side with nothing resting, or with no recent book to look into,
-    /// has no quote.
+    /// `fresh` is its top of book from the latest scan, newer than any book kept
+    /// here, so each side starts there. Behind it go the kept book's levels at
+    /// worse prices: whatever rested at better ones has been taken or pulled
+    /// since, or it would still be the top. Where the scan gave a price but no
+    /// size (Polymarket's does), the kept book says what rests at that price too.
+    /// A side with nothing resting now is empty, whatever the kept book held; one
+    /// with no recent book to look into is the fresh top alone.
+    pub fn book_now(
+        &self,
+        venue: Venue,
+        id: u64,
+        fresh: &Top,
+        now_ms: i64,
+        stale_after: Duration,
+    ) -> (Book, Option<i64>) {
+        let kept = self
+            .books(venue)
+            .get(&id)
+            .filter(|ladder| now_ms - ladder.at <= stale_after.as_millis() as i64);
+        let bids = side_now(
+            fresh.bid,
+            fresh.bid_size,
+            kept.map(|ladder| ladder.book.bids.as_slice()),
+            |a, b| a < b - EPS,
+        );
+        let asks = side_now(
+            fresh.ask,
+            fresh.ask_size,
+            kept.map(|ladder| ladder.book.asks.as_slice()),
+            |a, b| a > b + EPS,
+        );
+        (Book { bids, asks }, kept.map(|ladder| ladder.at))
+    }
+
+    /// The quote of a market for `shares` at once on one venue: on each side, the
+    /// price of the level where what rests from the best down adds up to that
+    /// many shares, by the book as best known now (see [`Depths::book_now`]). A
+    /// side that does not hold that many shares has no quote.
     pub fn quote(
         &self,
         venue: Venue,
@@ -113,47 +146,42 @@ impl Depths {
         now_ms: i64,
         stale_after: Duration,
     ) -> Top {
-        let deep = self
-            .books(venue)
-            .get(&id)
-            .filter(|ladder| now_ms - ladder.at <= stale_after.as_millis() as i64)
-            .map(|ladder| ladder.book.top_at(shares))
-            .unwrap_or_default();
-        let side = |price: Option<f64>,
-                    size: Option<f64>,
-                    deep: Option<(f64, f64)>,
-                    worse: fn(f64, f64) -> f64| {
-            let price = price?;
-            if size.is_some_and(|size| size + EPS >= shares) {
-                return Some((price, size));
-            }
-            let (deep_price, deep_size) = deep?;
-            Some((worse(deep_price, price), Some(deep_size)))
-        };
-        let bid = side(
-            fresh.bid,
-            fresh.bid_size,
-            deep.bid.zip(deep.bid_size),
-            f64::min,
-        );
-        let ask = side(
-            fresh.ask,
-            fresh.ask_size,
-            deep.ask.zip(deep.ask_size),
-            f64::max,
-        );
-        Top {
-            bid: bid.map(|(price, _)| price),
-            bid_size: bid.and_then(|(_, size)| size),
-            ask: ask.map(|(price, _)| price),
-            ask_size: ask.and_then(|(_, size)| size),
+        if shares <= EPS {
+            return *fresh;
         }
+        let (book, _) = self.book_now(venue, id, fresh, now_ms, stale_after);
+        book.top_at(shares)
     }
 
     /// Forgets the books of markets no longer on the list.
     fn retain(&mut self, live: &HashSet<u64>) {
         self.predict.retain(|id, _| live.contains(id));
         self.poly.retain(|id, _| live.contains(id));
+    }
+}
+
+/// One side of a book as best known now: the fresh best level, then the kept
+/// levels `worse` than it. With no size for the fresh level, the kept book's
+/// levels at its price stand in for it.
+fn side_now(
+    price: Option<f64>,
+    size: Option<f64>,
+    kept: Option<&[Level]>,
+    worse: impl Fn(f64, f64) -> bool,
+) -> Vec<Level> {
+    let Some(price) = price else {
+        return Vec::new();
+    };
+    let kept = kept.unwrap_or_default();
+    match size {
+        Some(size) => std::iter::once(Level { price, size })
+            .chain(kept.iter().filter(|l| worse(l.price, price)).copied())
+            .collect(),
+        None => kept
+            .iter()
+            .filter(|l| !worse(price, l.price))
+            .copied()
+            .collect(),
     }
 }
 
@@ -308,7 +336,6 @@ pub async fn sweep_once(app: &App) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arb::Level;
 
     const NOW: i64 = 1_800_000_000_000;
     const FRESH: Duration = Duration::from_secs(600);
@@ -363,10 +390,18 @@ mod tests {
         // Since the book was read, a real order took the top of each side: no need to look deeper.
         let improved = top(Some((0.29, 150.0)), Some((0.33, 120.0)));
         assert_eq!(quote(&improved), improved);
-        // The dust was taken and the orders behind it pulled back: the old book's
-        // prices are better than anything resting now, so the new top bounds them.
+        // The book moved against us: everything the old one held at 28c and 35c
+        // is gone, or it would still be the top. Five shares rest at the new top
+        // and nothing is known behind them, so a hundred have no price. (This
+        // used to read "26c for 403 shares": the new price with the old sizes.)
         let worse = top(Some((0.26, 5.0)), Some((0.37, 5.0)));
-        assert_eq!(quote(&worse), top(Some((0.26, 403.0)), Some((0.37, 252.0))));
+        assert_eq!(quote(&worse), Top::default());
+        // Where the old book had levels behind the new top, those still count.
+        let between = top(Some((0.275, 50.0)), Some((0.355, 50.0)));
+        assert_eq!(
+            quote(&between),
+            top(Some((0.27, 950.0)), Some((0.36, 850.0)))
+        );
         // A side with nothing resting now has no quote, whatever the old book held.
         let one_sided = top(Some((0.30, 3.0)), None);
         assert_eq!(quote(&one_sided), top(Some((0.28, 403.0)), None));
@@ -401,6 +436,36 @@ mod tests {
         assert_eq!(
             Depths::default().quote(Venue::Poly, 7, &prices_only, 100.0, NOW, FRESH),
             Top::default()
+        );
+    }
+
+    #[test]
+    fn the_book_now_says_when_what_is_behind_its_top_was_read() {
+        let depths = depths_with(Venue::Predict, &dusty(), NOW - 30_000);
+        let fresh = top(Some((0.29, 150.0)), Some((0.33, 120.0)));
+        let (book, at) = depths.book_now(Venue::Predict, 7, &fresh, NOW, FRESH);
+        assert_eq!(at, Some(NOW - 30_000));
+        assert_eq!(
+            book.bids,
+            vec![lv(0.29, 150.0), lv(0.28, 400.0), lv(0.27, 900.0)]
+        );
+        assert_eq!(
+            book.asks,
+            vec![lv(0.33, 120.0), lv(0.35, 250.0), lv(0.36, 800.0)]
+        );
+        // Without a recent kept book there is only the top, and no time to give.
+        let (book, at) = Depths::default().book_now(Venue::Predict, 7, &fresh, NOW, FRESH);
+        assert_eq!((book.bids.len(), book.asks.len(), at), (1, 1, None));
+        // No size at the top is no quote at all for a size, but the top itself stands.
+        let none = Depths::default();
+        let prices_only = Top {
+            bid: Some(0.30),
+            ask: Some(0.31),
+            ..Top::default()
+        };
+        assert_eq!(
+            none.quote(Venue::Poly, 7, &prices_only, 0.0, NOW, FRESH),
+            prices_only
         );
     }
 

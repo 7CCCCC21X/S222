@@ -43,6 +43,8 @@ fn retry_after(tries: u8) -> Duration {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Translated {
     pub question: String,
+    /// The market's short name within its category, such as a team or a line.
+    pub label: Option<String>,
     /// Names of the two outcomes, the one the book is priced in first.
     pub outcomes: Option<[String; 2]>,
 }
@@ -136,6 +138,7 @@ impl Translations {
                 if let Some(question) = wording(category.title.as_deref(), market) {
                     let translated = Translated {
                         question,
+                        label: market.label.clone(),
                         outcomes: market.outcomes.clone(),
                     };
                     self.markets.insert(market.market_id, Arc::new(translated));
@@ -405,6 +408,7 @@ mod tests {
             translations.get(1).unwrap().as_ref(),
             &Translated {
                 question: "会降息吗？".into(),
+                label: None,
                 outcomes
             }
         );

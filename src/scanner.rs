@@ -14,6 +14,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 use crate::arb::Top;
+use crate::buy;
 use crate::config::Config;
 use crate::depth::{self, Depths, Venue};
 use crate::http::ApiError;
@@ -30,6 +31,9 @@ const HISTORY_STEP_SECS: i64 = 60;
 const HISTORY_MAX_PAIRS: usize = 3000;
 /// While the first catalog loads, what has been matched so far is published this often.
 const PARTIAL_PUBLISH_PAGES: usize = 8;
+/// Pairs whose full books a scan reads besides the crossing ones: those where one
+/// outcome costs least on Predict next to Polymarket's price, for the outright-buy list.
+const CHEAP_PAIRS: usize = 60;
 
 /// Everything the HTTP handlers and the background loops share.
 pub struct App {
@@ -257,10 +261,11 @@ async fn match_page(app: Arc<App>, markets: Vec<Market>) -> Result<Vec<Pair>, Ap
         .flat_map(|m| m.polymarket_condition_ids.iter().cloned())
         .collect();
     let twins = app.poly.markets(&ids).await?;
-    // Closed markets are absent from the lookup; ones that stopped taking orders are dropped here.
+    // Closed markets should be absent from the lookup; ones that stopped taking
+    // orders, or slipped through closed, are dropped here.
     let by_condition: HashMap<String, _> = twins
         .iter()
-        .filter(|t| t.accepting_orders != Some(false))
+        .filter(|t| t.accepting_orders != Some(false) && t.closed != Some(true))
         .map(|t| (t.condition_id.to_lowercase(), t))
         .collect();
     let now_secs = chrono::Utc::now().timestamp();
@@ -276,6 +281,31 @@ async fn match_page(app: Arc<App>, markets: Vec<Market>) -> Result<Vec<Pair>, Ap
         .collect())
 }
 
+/// The Polymarket lookups of a catalog refresh, in the order of Predict's pages.
+/// Whatever is still running when the refresh is given up is stopped with it.
+#[derive(Default)]
+struct Matching(VecDeque<JoinHandle<Result<Vec<Pair>, ApiError>>>);
+
+impl Matching {
+    /// Adds the pairs of the lookups done so far to `pairs`, in order, stopping at
+    /// the first still running. `all` waits for every one instead.
+    async fn collect(&mut self, pairs: &mut Vec<Pair>, all: bool) -> Result<(), ApiError> {
+        while self.0.front().is_some_and(|task| all || task.is_finished()) {
+            let task = self.0.pop_front().expect("a task was just seen");
+            pairs.extend(task.await.expect("matching task panicked")?);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Matching {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
+}
+
 /// Pages through every open Predict market and pairs the linked ones. While no
 /// complete catalog exists yet, publishes what it has every few pages so the
 /// board fills in as the first load progresses.
@@ -283,7 +313,7 @@ async fn refresh_catalog(app: &Arc<App>) -> Result<Catalog, ApiError> {
     let first_load = !app.catalog().is_some_and(|c| c.complete);
     let mut catalog = Catalog::default();
     let mut seen: HashSet<u64> = HashSet::new();
-    let mut matching: VecDeque<JoinHandle<Result<Vec<Pair>, ApiError>>> = VecDeque::new();
+    let mut matching = Matching::default();
     let mut cursor: Option<String> = None;
     let mut pages = 0;
 
@@ -312,18 +342,19 @@ async fn refresh_catalog(app: &Arc<App>) -> Result<Catalog, ApiError> {
                 .filter_map(|market| Solo::build(market, now_secs)),
         );
         if !linked.is_empty() {
-            matching.push_back(tokio::spawn(match_page(app.clone(), linked)));
+            matching
+                .0
+                .push_back(tokio::spawn(match_page(app.clone(), linked)));
         }
 
         cursor = page.cursor;
         let last = cursor.is_none();
         let publish = first_load && pages % PARTIAL_PUBLISH_PAGES == 0;
-        if last || publish {
-            for task in matching.drain(..) {
-                let pairs = task.await.expect("matching task panicked")?;
-                catalog.pairs.extend(pairs);
-            }
-        }
+        // Lookups that are done are taken in as the pages go by, so that a failure
+        // ends the refresh at once rather than after the last page.
+        matching
+            .collect(&mut catalog.pairs, last || publish)
+            .await?;
         if last {
             break;
         }
@@ -423,14 +454,15 @@ async fn scan(app: &App, catalog: Arc<Catalog>) -> Result<Snapshot, ApiError> {
         .collect();
 
     // Full books for the pairs that cross: the top level alone says nothing about
-    // how much can actually be taken.
+    // how much can actually be taken. And for those cheapest to buy outright on
+    // Predict, so that what that list shows of them is as fresh as the scan.
     let (crossing, depth_skipped) = crossing_pairs(&states, app.cfg.depth_limit);
-    if !crossing.is_empty() {
-        let focus_ids: Vec<u64> = crossing.iter().map(|&i| pairs[i].id).collect();
-        let focus_tokens: Vec<String> = crossing
-            .iter()
-            .map(|&i| pairs[i].poly_token.clone())
-            .collect();
+    let cheap = cheap_pairs(pairs, &states, &crossing, CHEAP_PAIRS);
+    let focus: Vec<usize> = crossing.iter().chain(&cheap).copied().collect();
+    if !focus.is_empty() {
+        let focus_ids: Vec<u64> = focus.iter().map(|&i| pairs[i].id).collect();
+        let focus_tokens: Vec<String> =
+            focus.iter().map(|&i| pairs[i].poly_token.clone()).collect();
         match tokio::try_join!(
             app.predict.orderbooks(&focus_ids),
             app.poly.books(&focus_tokens)
@@ -438,7 +470,7 @@ async fn scan(app: &App, catalog: Arc<Catalog>) -> Result<Snapshot, ApiError> {
             Ok((predict_books, poly_books)) => {
                 // These books are as fresh as books get: keep them for sized quotes too.
                 let mut depths = app.depths_mut();
-                for &i in &crossing {
+                for &i in &focus {
                     let pair = &pairs[i];
                     let (predict, poly) = (
                         predict_books.get(&pair.id),
@@ -483,6 +515,36 @@ fn crossing_pairs(states: &[PairState], limit: usize) -> (Vec<usize>, usize) {
         crossing.into_iter().take(limit).map(|(i, _)| i).collect(),
         skipped,
     )
+}
+
+/// Indices of the pairs not among `crossing` where one outcome costs less on
+/// Predict, fee included, than Polymarket's mid price for it: at most `limit` of
+/// them, cheapest first. Only pairs the outright-buy list shows by default count:
+/// none whose resolution is under way, whose outcomes line up by order alone, or
+/// whose fee is not known.
+fn cheap_pairs(
+    pairs: &[Pair],
+    states: &[PairState],
+    crossing: &[usize],
+    limit: usize,
+) -> Vec<usize> {
+    let crossing: HashSet<usize> = crossing.iter().copied().collect();
+    let mut cheap: Vec<(usize, f64)> = pairs
+        .iter()
+        .zip(states)
+        .enumerate()
+        .filter(|(i, (pair, _))| {
+            !crossing.contains(i)
+                && !pair.resolving
+                && pair.aligned_by_name
+                && pair.predict_fee_known
+        })
+        .filter_map(|(i, (pair, state))| Some((i, buy::top_discount(pair, state)?)))
+        .filter(|(_, discount)| *discount > 0.0)
+        .collect();
+    cheap.sort_by(|a, b| b.1.total_cmp(&a.1));
+    cheap.truncate(limit);
+    cheap.into_iter().map(|(i, _)| i).collect()
 }
 
 /// Appends this scan to the in-memory history, at most once a minute.

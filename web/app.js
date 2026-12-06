@@ -2,7 +2,7 @@
 
 import { $, h, cents, signedCents, usd, usdWhole, usdCompact, pct, count, daysLeft, ago, dateTime, debounce } from "./util.js";
 import { GapChart } from "./charts.js";
-import { GROUPS, VENUES, venueKey, language, setLanguage, isTranslated, titleOf, otherTitleOf, outcomesOf, tagsOf, rewardTerms, rewardNote, rewardNext, passedOverNote } from "./labels.js";
+import { GROUPS, VENUES, venueKey, language, setLanguage, isTranslated, titleOf, otherTitleOf, outcomesOf, tagsOf, rewardTerms, rewardNote, rewardNext, passedOverNote, predictLabelOf } from "./labels.js";
 import { setupDrawer, openDrawer, openMarket, refreshDrawer } from "./detail.js";
 import { setupTrace, showTrace, redrawTrace, traceStatus } from "./trace.js";
 
@@ -34,6 +34,23 @@ const DEFAULTS = {
   minReward: "",
   // Quote every market for at least this many shares at once, past any dust.
   minShares: "",
+  // Buying one outcome outright on Predict: USD to spend on each, which of
+  // Polymarket's prices to measure against, which outcome, and the least
+  // discount in cents (blank for anything cheaper at all).
+  budget: "",
+  anchor: "ask",
+  outcome: "both",
+  minDiscount: "",
+  // Least USD that can be bought with every share at least that much cheaper.
+  minRoom: "",
+  // Widest Polymarket spread, in cents: past it, its prices say little.
+  polyWidth: "3",
+  // Range of the all-in average price, in cents.
+  minPrice: "",
+  maxPrice: "",
+  minPolyVolume: "",
+  // Markets whose outcomes line up by their order alone.
+  byIndex: false,
   crossed: false,
   twoSided: false,
   // Only markets with a reward period running.
@@ -63,8 +80,20 @@ const INPUTS = {
   minLiquidity: "#f-min-liquidity",
   minReward: "#f-min-reward",
   minShares: "#f-min-shares",
+  budget: "#f-budget",
+  anchor: "#f-anchor",
+  outcome: "#f-outcome",
+  minDiscount: "#f-min-discount",
+  minRoom: "#f-min-room",
+  polyWidth: "#f-poly-width",
+  minPrice: "#f-min-price",
+  maxPrice: "#f-max-price",
+  minPolyVolume: "#f-min-poly-volume",
 };
-const CHECKS = { crossed: "#f-crossed", twoSided: "#f-two-sided", rewarded: "#f-rewarded", resolving: "#f-resolving", rounds: "#f-rounds" };
+const CHECKS = { crossed: "#f-crossed", twoSided: "#f-two-sided", rewarded: "#f-rewarded", resolving: "#f-resolving", rounds: "#f-rounds", byIndex: "#f-by-index" };
+
+/** Polymarket's prices a buy can be measured against. */
+const ANCHORS = { ask: "卖一", mid: "中间价", bid: "买一" };
 
 // ── table definitions ──────────────────────────────────────────────────────
 
@@ -125,6 +154,47 @@ function makerCell(row) {
   return signedCell(row.maker, side);
 }
 
+/** The outcome a buy row is about, and what it goes by on its Predict page. */
+function buyWhatCell(row) {
+  const name = outcomesOf(row, "predict")[row.outcome === "first" ? 0 : 1];
+  const label = predictLabelOf(row);
+  return [
+    h("div", { class: "leg" }, venueKey("predict"), "Predict 买 ", h("b", null, name)),
+    label ? h("span", { class: "cell-sub", title: "Predict 事件页上，这个市场那一行的名字" }, `页面上「${label}」那一行`) : null,
+  ];
+}
+
+/** What the budget pays a share on Predict, fee included, and how deep it reaches. */
+function buyPriceCell(row) {
+  const q = row.quote;
+  const sub = q.levels > 1 ? `吃 ${q.levels} 档，最高 ${cents(q.worst)}` : `卖一 ${cents(q.best)}`;
+  return h("span", { title: `Predict 卖一 ${cents(q.best)}，含手续费每份 ${cents(q.best_unit, 3)}` }, cents(q.avg), h("span", { class: "cell-sub" }, sub));
+}
+
+function buySharesCell(row) {
+  const q = row.quote;
+  if (q.filled) return [count(q.shares, q.shares < 100 ? 1 : 0), h("span", { class: "cell-sub" }, `花 ${usd(q.cost)}`)];
+  // Short of the budget: the book holds no more, or only its top has been read.
+  const why = row.depth_at == null ? `只读到第一档，${usd(q.cost)}` : `盘口只够 ${usd(q.cost)}`;
+  return [count(q.shares, q.shares < 100 ? 1 : 0), h("span", { class: "cell-sub warn" }, `⚠ ${why}`)];
+}
+
+function buyPolyCell(row) {
+  const poly = row.poly;
+  const quote = [cents(poly.bid), h("span", { class: "muted" }, " / "), cents(poly.ask)];
+  // How far apart its prices are, and how much trades there: how far they can be trusted.
+  const sub = `价差 ${cents(row.poly_width)} · 24h ${usdCompact(poly.volume24h)}`;
+  return h("span", { title: poly.top ? passedOverNote(poly.top, sizing()) : null }, quote, h("span", { class: "cell-sub" }, sub));
+}
+
+/** How old the prices of a buy row are: the top of both books comes with each scan, what lies behind it from the kept books. */
+function buyAgeCell(row) {
+  const top = text(ago(data.now - data.at));
+  const deep = row.quote.levels > 1 || !row.quote.filled;
+  if (!deep || row.depth_at == null || row.depth_at === data.at) return top;
+  return [top, h("span", { class: "cell-sub", title: "按预算往下吃到的那几档，是这个时间读取的盘口" }, `深度 ${ago(data.now - row.depth_at)}`)];
+}
+
 const COLUMNS = {
   predictQuotes: { label: "Predict", sub: "买 / 卖", venue: "predict", cell: (r) => quotesCell(r.predict) },
   polyQuotes: { label: "Polymarket", sub: "买 / 卖", venue: "poly", cell: (r) => quotesCell(r.poly) },
@@ -151,6 +221,24 @@ const COLUMNS = {
   polyMid: { label: "Polymarket", sub: "中间价", venue: "poly", cell: (r) => cents(r.poly.mid) },
   gap: { label: "中间价差", sub: "Predict − Polymarket", sort: "gap", cell: (r) => text(signedCents(r.gap), r.gap == null ? "muted" : "") },
   width: { label: "买卖价差", sub: "卖一 − 买一", sort: "width", ascending: true, cell: (r) => cents(r.width) },
+  buyWhat: { label: "买什么", sub: "只买这一边", left: true, cell: buyWhatCell },
+  buyPrice: { label: "Predict 含费均价", sub: "按预算吃单", venue: "predict", sort: "avg", ascending: true, cell: buyPriceCell },
+  buyShares: { label: "可买份数", sub: "按预算", cell: buySharesCell },
+  buyPoly: { label: "Polymarket", sub: "同一结果 买 / 卖", venue: "poly", sort: "poly_width", ascending: true, cell: buyPolyCell },
+  buyDiscount: { label: "折价", sub: "每份，比参考价便宜", sort: "discount", cell: (r) => signedCell(r.quote.discount, `参考 ${cents(r.quote.reference)}`) },
+  buyRoi: {
+    label: "折价率",
+    sub: "折价 ÷ 均价",
+    sort: "roi",
+    cell: (r) => [pct(r.quote.roi), r.quote.apy == null ? null : h("span", { class: "cell-sub" }, `年化 ${pct(r.quote.apy)}`)],
+  },
+  buyRoom: {
+    label: "折价内可买",
+    sub: "每份折价不低于设定",
+    sort: "room",
+    cell: (r) => [usd(r.quote.room.cost), h("span", { class: "cell-sub" }, `${count(r.quote.room.shares)} 份`)],
+  },
+  buyAge: { label: "报价时间", sub: "第一档 · 深度", cell: buyAgeCell },
 };
 
 const MODES = {
@@ -158,6 +246,15 @@ const MODES = {
     sort: "profit",
     note: "两边同时吃单：在一边买 Yes、另一边买 No，成本合计低于 $1 的部分即锁定利润。默认按可锁定利润排序。",
     columns: ["predictQuotes", "polyQuotes", "plan", "net", "cost", "profit", "roi", "apy", "reward", "days"],
+  },
+  buy: {
+    sort: "discount",
+    note: () => {
+      const budget = budgetOf();
+      const how = budget > 0 ? `按预算 ${usdCompact(budget)} 沿 Predict 盘口吃单` : "只看 Predict 第一档";
+      return `只在 Predict 买一个结果、不对冲：${how}，含手续费的均价比 Polymarket 上同一结果的${ANCHORS[filters.anchor]}便宜多少。这不是套利，结果不成立就亏掉本金。`;
+    },
+    columns: ["buyWhat", "buyPrice", "buyShares", "buyPoly", "buyDiscount", "buyRoi", "buyRoom", "buyAge", "days"],
   },
   maker: {
     sort: "predict_volume",
@@ -184,9 +281,22 @@ let data = null;
 let dataMode = null;
 const titles = new Map();
 let titlesKey = null;
+/** The catalog the titles belong to: a new one drops those of markets that left it. */
+let titlesVersion = null;
+/** What the board on screen was fetched for: the request, the scan, the titles and books then. */
+let dataKey = null;
 let pollTimer = null;
 
 const isSolo = () => filters.mode === "solo";
+/** Buying one outcome outright on Predict. */
+const isBuy = () => filters.mode === "buy";
+/** The USD a buy is priced for: what the box says, or $100. */
+const budgetOf = () => {
+  const budget = Number.parseFloat(filters.budget);
+  return Number.isFinite(budget) && budget >= 0 ? budget : 100;
+};
+/** A mode's description, which may depend on the filters. */
+const noteOf = (mode) => (typeof mode.note === "function" ? mode.note() : mode.note);
 /** The wallet lookup, which has no board of its own. */
 const isTrace = () => filters.mode === "trace";
 /** The size quotes are asked for, in shares; 0 for the plain top of each book. */
@@ -211,7 +321,7 @@ function readHash() {
   // A link that gives day bounds without saying so means a custom range.
   if (!params.has("horizon") && (result.minDays || result.maxDays)) result.horizon = "custom";
   // A hand-edited link may name a choice the menus do not offer.
-  for (const key of ["matches", "horizon"]) {
+  for (const key of ["matches", "horizon", "anchor", "outcome"]) {
     if (![...$(INPUTS[key]).options].some((option) => option.value === result[key])) result[key] = DEFAULTS[key];
   }
   return result;
@@ -245,11 +355,39 @@ function listRequest() {
   };
   if (filters.q.trim()) params.set("q", filters.q.trim());
   if (filters.groups) params.set("groups", filters.groups);
-  if (filters.twoSided) params.set("two_sided", "1");
   if (filters.resolving) params.set("resolving", "1");
+  if (sizing() > 0) params.set("min_shares", String(sizing()));
+  const horizon = () => {
+    params.set("matches", filters.matches);
+    if (filters.horizon === "custom") {
+      number("minDays", "min_days");
+      number("maxDays", "max_days");
+    } else if (filters.horizon === "le7") {
+      params.set("max_days", "7");
+    } else if (filters.horizon !== "any") {
+      params.set("min_days", filters.horizon);
+    }
+  };
+
+  if (isBuy()) {
+    horizon();
+    params.set("budget", String(budgetOf()));
+    params.set("anchor", filters.anchor);
+    if (filters.outcome !== "both") params.set("outcome", filters.outcome);
+    number("minDiscount", "min_discount", 0.01);
+    number("minApy", "min_apy", 0.01);
+    number("minRoom", "min_room");
+    number("polyWidth", "max_poly_width", 0.01);
+    number("minPrice", "min_price", 0.01);
+    number("maxPrice", "max_price", 0.01);
+    number("minPolyVolume", "min_poly_volume");
+    if (filters.byIndex) params.set("by_index", "1");
+    return `/api/buys?${params}`;
+  }
+
+  if (filters.twoSided) params.set("two_sided", "1");
   if (filters.rewarded) params.set("rewarded", "1");
   number("minReward", "min_reward");
-  if (sizing() > 0) params.set("min_shares", String(sizing()));
 
   if (isSolo()) {
     number("minVolume", "min_predict_volume");
@@ -259,15 +397,7 @@ function listRequest() {
   }
 
   params.set("points", "1");
-  params.set("matches", filters.matches);
-  if (filters.horizon === "custom") {
-    number("minDays", "min_days");
-    number("maxDays", "max_days");
-  } else if (filters.horizon === "le7") {
-    params.set("max_days", "7");
-  } else if (filters.horizon !== "any") {
-    params.set("min_days", filters.horizon);
-  }
+  horizon();
   if (filters.mode === "taker") {
     number("minProfit", "min_profit");
     number("minApy", "min_apy", 0.01);
@@ -300,12 +430,20 @@ async function refresh() {
       delay = status.scan_interval_secs * 1000;
     } else if (status.prices) {
       const request = listRequest();
-      const body = await getJSON(request);
-      if (mine !== round) return;
-      // Filters changed while this was in flight: their own request is about to go out.
-      if (request === listRequest()) {
-        [data, dataMode] = [body, filters.mode];
-        renderBoard();
+      // The same request, made after the same scan, with the same titles and
+      // books on hand, gets the same answer: the one on screen.
+      const key = [request, status.prices.at, status.translations?.markets ?? 0, status.depth?.books ?? 0].join("|");
+      if (!(data && dataMode === filters.mode && key === dataKey)) {
+        const body = await getJSON(request);
+        if (mine !== round) return;
+        // Filters changed while this was in flight: their own request is about to go out.
+        if (request === listRequest()) {
+          [data, dataMode, dataKey] = [body, filters.mode, key];
+          renderBoard();
+        }
+      } else {
+        // A filter changed and changed back: the board on screen is still the answer.
+        undim();
       }
       // Come back just after the next scan is due.
       const scan = status.scan_interval_secs * 1000;
@@ -336,6 +474,9 @@ async function loadTitles() {
   titlesKey = key;
   try {
     const body = await getJSON(`/api/titles?lang=${language()}&v=${encodeURIComponent(key)}`);
+    // A new catalog: markets that have left it take their titles with them.
+    if (version !== titlesVersion) titles.clear();
+    titlesVersion = version;
     for (const [id, title] of Object.entries(body.titles)) titles.set(Number(id), title);
   } catch {
     titlesKey = null;
@@ -458,6 +599,18 @@ function renderTiles() {
     );
     return;
   }
+  if (isBuy()) {
+    const anchor = `Polymarket ${ANCHORS[filters.anchor]}`;
+    const budget = budgetOf();
+    $("#kpis").replaceChildren(
+      tile("更便宜的结果", figure(summary?.matching), summary ? `${count(summary.markets)} 个市场 · 含费比 ${anchor} 便宜` : `含费比 ${anchor} 便宜`),
+      tile("最大折价", summary?.best_discount != null ? signedCents(summary.best_discount) : "—", `每份，相对 ${anchor}`),
+      tile("按预算可省合计", figure(summary?.value, usdCompact), budget > 0 ? `每个结果各买 ${usdCompact(budget)}，按参考价算` : "每个结果只买第一档，按参考价算"),
+      tile("折价内可买合计", figure(summary?.room, usdCompact), "每份折价都不低于设定值时的盘口容量"),
+      tile("盘口不够预算", figure(summary?.short), budget > 0 ? `Predict 上买不满 ${usdCompact(budget)} 的结果` : "只看第一档时不适用"),
+    );
+    return;
+  }
   const floor = status ? usd(status.min_counted_profit).replace(".00", "") : "$1";
   const yieldOnCapital = summary && summary.capital > 0 ? summary.profit / summary.capital : null;
   $("#kpis").replaceChildren(
@@ -483,14 +636,20 @@ const wantsPoints = () => filters.rewarded || Number.parseFloat(filters.minRewar
  * What the view leaves out although it passes every other filter, and how to
  * bring it back: single fixtures among the pairs, up/down rounds among the rest.
  */
-function hiddenNote(summary) {
+function hiddenNotes(summary) {
   if (isSolo()) {
-    if (!(summary.hidden_rounds > 0)) return null;
-    return { text: `另有 ${count(summary.hidden_rounds)} 个涨跌轮次没有显示`, label: "显示", action: change({ rounds: true }) };
+    if (!(summary.hidden_rounds > 0)) return [];
+    return [{ text: `另有 ${count(summary.hidden_rounds)} 个涨跌轮次没有显示`, label: "显示", action: change({ rounds: true }) }];
   }
-  if (!(summary.hidden_matches > 0)) return null;
-  const what = filters.matches === "pregame" ? "进行中的比赛盘" : "比赛盘";
-  return { text: `另有 ${count(summary.hidden_matches)} 个${what}被隐藏`, label: "显示", action: change({ matches: "all" }) };
+  const notes = [];
+  if (summary.hidden_matches > 0) {
+    const what = filters.matches === "pregame" ? "进行中的比赛盘" : "比赛盘";
+    notes.push({ text: `另有 ${count(summary.hidden_matches)} 个${what}被隐藏`, label: "显示", action: change({ matches: "all" }) });
+  }
+  if (summary.hidden_by_index > 0) {
+    notes.push({ text: `另有 ${count(summary.hidden_by_index)} 个结果名称只能按顺序对应的被隐藏`, label: "显示", action: change({ byIndex: true }) });
+  }
+  return notes;
 }
 
 /** A click handler that changes some filters and fetches again. */
@@ -500,7 +659,7 @@ const change = (changes) => () => {
 };
 
 /** Every filter at its widest, so that nothing but the search decides what is listed. */
-const WIDEST = { matches: "all", resolving: true, rounds: true, minMaker: "", maxWidth: "" };
+const WIDEST = { matches: "all", resolving: true, rounds: true, minMaker: "", maxWidth: "", byIndex: true, polyWidth: "", minDiscount: "-100" };
 
 /**
  * What the search found that the other filters keep off the list, and a way to
@@ -508,9 +667,11 @@ const WIDEST = { matches: "all", resolving: true, rounds: true, minMaker: "", ma
  * found includes whatever that note would count.
  */
 function searchNote() {
-  const keptOut = (data.found ?? 0) - data.total;
+  // A market can be listed once for each outcome to buy: count markets.
+  const keptOut = (data.found ?? 0) - (data.listed ?? data.total);
   if (!(keptOut > 0)) return null;
-  const everything = change({ ...DEFAULTS, ...WIDEST, mode: filters.mode, q: filters.q, minShares: filters.minShares });
+  const keep = { mode: filters.mode, q: filters.q, minShares: filters.minShares, budget: filters.budget, anchor: filters.anchor };
+  const everything = change({ ...DEFAULTS, ...WIDEST, ...keep });
   return { text: `这个搜索共找到 ${count(data.found)} 个，另外 ${count(keptOut)} 个被其他筛选条件挡住`, label: "全部显示", action: everything };
 }
 
@@ -526,11 +687,16 @@ function elsewhereNote() {
 /** Whether the search box holds a link to one of the venues. */
 const searchesByLink = () => /(predict\.fun|polymarket\.com)\//i.test(filters.q);
 
+/** The board, dimmed while new figures are on their way, back to full strength. */
+const undim = () => {
+  for (const el of [$("#gap-chart"), $("#pairs"), $("#kpis")]) el.classList.remove("refetching");
+};
+
 function renderBoard() {
   if (isTrace()) return;
-  for (const el of [$("#gap-chart"), $("#pairs"), $("#kpis")]) el.classList.remove("refetching");
+  undim();
   renderTiles();
-  if (!isSolo()) {
+  if (!isSolo() && !isBuy()) {
     const points = data.points;
     const arbs = points.filter((p) => p[3] != null && p[3] > 0).length;
     gapChart.setPoints(points, "当前筛选下没有两边报价都够紧的市场");
@@ -549,7 +715,7 @@ function renderNoData() {
   renderTiles();
   gapChart.setPoints([], waiting);
   $("#gap-legend").replaceChildren();
-  $("#table-sub").textContent = MODES[filters.mode].note;
+  $("#table-sub").textContent = noteOf(MODES[filters.mode]);
   $("#pairs thead").replaceChildren();
   $("#pairs tbody").replaceChildren(h("tr", { class: "empty-row" }, h("td", null, waiting)));
   $("#table-count").textContent = "";
@@ -601,13 +767,18 @@ function renderTable() {
   if (isTrace()) return;
   const mode = MODES[filters.mode];
   const sized = dataMode === filters.mode && data.min_shares > 0;
-  $("#table-sub").textContent = sized ? `${mode.note} 报价按一次至少成交 ${count(data.min_shares)} 份计算，不够量的零碎挂单不算。` : mode.note;
+  const note = noteOf(mode);
+  const sizedNote = isBuy()
+    ? `Polymarket 的参考价按一次至少成交 ${count(data.min_shares)} 份计算。`
+    : `报价按一次至少成交 ${count(data.min_shares)} 份计算，不够量的零碎挂单不算。`;
+  $("#table-sub").textContent = sized ? `${note} ${sizedNote}` : note;
   $("#pairs thead").replaceChildren(h("tr", null, h("th", { scope: "col" }, "市场"), mode.columns.map(headerCell)));
   // While a new view's rows are on their way, the old view's cannot fill these columns.
   const rows = dataMode === filters.mode ? data.rows : [];
   const kind = isSolo() ? "solo" : "pair";
   const body = rows.map((row) => {
-    const open = () => openDrawer(row.id, kind, titleOf(row));
+    // A buy opens on the outcome it is about.
+    const open = () => openDrawer(row.id, kind, titleOf(row), null, { outcome: row.outcome });
     const onKey = (event) => {
       if (event.key !== "Enter" && event.key !== " ") return;
       event.preventDefault();
@@ -627,7 +798,11 @@ function renderTable() {
   const current = dataMode === filters.mode;
   const total = current ? data.total : 0;
   const summary = current ? data.summary : null;
-  const notes = [`共 ${count(total)} 个市场符合筛选，显示前 ${count(rows.length)} 个`];
+  const notes = [
+    isBuy() && summary
+      ? `共 ${count(total)} 个结果符合筛选（${count(summary.markets)} 个市场），显示前 ${count(rows.length)} 个`
+      : `共 ${count(total)} 个市场符合筛选，显示前 ${count(rows.length)} 个`,
+  ];
   if (summary?.rewarded > 0 && !wantsPoints()) notes.push(`其中 ${count(summary.rewarded)} 个积分已激活，合计 ${count(summary.reward_rate)} PP/时`);
   // Titles the server is about to fetch; those Predict has no translation for stay in English.
   if (language() === "zh" && rows.length > 0 && data.titles_pending > 0) notes.push("部分中文标题还在抓取，稍后自动补上");
@@ -636,7 +811,8 @@ function renderTable() {
   if (sized && depth && depth.books < depth.wanted * 0.98) notes.push(`盘口还在读取（${count(depth.books)} / ${count(depth.wanted)}），没读到的市场暂时没有按份额的报价`);
   const footer = [notes.join(" · ")];
   // What is not on the list although it might be looked for, each with a way to get to it.
-  const pointers = current && summary ? [searchNote() ?? hiddenNote(summary), elsewhereNote()] : [];
+  const search = current && summary ? searchNote() : null;
+  const pointers = current && summary ? [...(search ? [search] : hiddenNotes(summary)), elsewhereNote()] : [];
   for (const pointer of pointers.filter(Boolean)) {
     footer.push(` · ${pointer.text} `, h("button", { type: "button", class: "link-btn", onclick: pointer.action }, pointer.label));
   }
@@ -678,7 +854,7 @@ function syncFilterControls() {
   }
   for (const [key, selector] of Object.entries(CHECKS)) $(selector).checked = filters[key];
   $("#f-two-sided-label").textContent = isSolo() ? "有买卖报价" : "两边都有买卖报价";
-  $("#gap-card").hidden = isSolo();
+  $("#gap-card").hidden = isSolo() || isBuy();
   const chosen = filters.groups ? filters.groups.split(",") : [];
   $("#groups-btn").textContent = chosen.length ? `分类：${chosen.map((g) => GROUPS[g] ?? g).join("、")}` : "分类：全部";
   for (const box of $("#groups-pop").querySelectorAll("input")) box.checked = chosen.includes(box.value);
@@ -785,6 +961,11 @@ setupDrawer({
   getJSON,
   // The drawer quotes its live books for the size the list is quoted for.
   query: () => (sizing() > 0 ? `?min_shares=${sizing()}` : ""),
+  // ...and starts its outright-buy sums from the list's settings.
+  buySettings: () => {
+    const discount = Number.parseFloat(filters.minDiscount);
+    return { budget: budgetOf(), anchor: filters.anchor, minDiscount: Number.isFinite(discount) ? discount / 100 : 0 };
+  },
   onToggle: () => {
     if (data) renderTable();
   },

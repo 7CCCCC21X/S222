@@ -115,6 +115,11 @@ pub struct GammaMarket {
     /// Kick-off of the fixture a sports market is about.
     pub game_start_time: Option<String>,
     pub accepting_orders: Option<bool>,
+    pub closed: Option<bool>,
+    /// Where UMA's resolution of the market stands: `proposed`, `disputed`,
+    /// `resolved`, or nothing while no outcome has been put forward. Trading
+    /// carries on meanwhile.
+    pub uma_resolution_status: Option<String>,
     pub fees_enabled: Option<bool>,
     pub fee_schedule: Option<FeeSchedule>,
     /// Name of the fee schedule, such as `sports_fees_v3`. It doubles as a category.
@@ -152,6 +157,15 @@ impl GammaMarket {
             ),
             _ => (0.0, 1.0),
         }
+    }
+
+    /// Whether an outcome has been put forward on Polymarket and its resolution is
+    /// under way, while the market may still be trading.
+    pub fn resolution_underway(&self) -> bool {
+        matches!(
+            self.uma_resolution_status.as_deref().map(str::trim),
+            Some(status) if !status.is_empty()
+        )
     }
 
     pub fn end_time(&self) -> Option<DateTime<Utc>> {

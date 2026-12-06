@@ -53,9 +53,10 @@ pub struct Market {
     pub is_neg_risk: bool,
     #[serde(default, deserialize_with = "nullable")]
     pub is_yield_bearing: bool,
-    /// Taker fee in basis points.
-    #[serde(default, deserialize_with = "nullable")]
-    pub fee_rate_bps: f64,
+    /// Taker fee in basis points. Absent, or out of all reason, it is unknown,
+    /// which is not the same as none: see [`Market::fee_bps`].
+    #[serde(default, deserialize_with = "flexible_number")]
+    pub fee_rate_bps: Option<f64>,
     #[serde(default, deserialize_with = "nullable")]
     pub outcomes: Vec<Outcome>,
     /// Condition ids of the same question on Polymarket, when Predict mirrors one.
@@ -132,9 +133,23 @@ fn timestamp<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option
         .map(|time| time.timestamp()))
 }
 
+/// The highest taker fee taken at face value. Predict charges 200 bps on every
+/// market; a figure far above that is a mistake, not a fee to price with.
+const MAX_FEE_BPS: f64 = 1000.0;
+
 impl Market {
-    /// Names of the two outcomes, the one the book is priced in first.
+    /// The taker fee in basis points, when Predict gave a believable one.
+    pub fn fee_bps(&self) -> Option<f64> {
+        self.fee_rate_bps
+            .filter(|bps| (0.0..=MAX_FEE_BPS).contains(bps))
+    }
+
+    /// Names of the two outcomes, the one the book is priced in first. `None`
+    /// unless the market has exactly those two.
     pub fn outcome_names(&self) -> Option<[String; 2]> {
+        if self.outcomes.len() != 2 {
+            return None;
+        }
         let name = |index_set| {
             self.outcomes
                 .iter()
@@ -678,8 +693,8 @@ mod tests {
 
         let m = &markets[0];
         assert_eq!(
-            (m.id, m.fee_rate_bps, m.decimal_precision),
-            (12742, 200.0, Some(3))
+            (m.id, m.fee_bps(), m.decimal_precision),
+            (12742, Some(200.0), Some(3))
         );
         assert_eq!(
             m.outcome_names(),
@@ -703,6 +718,8 @@ mod tests {
         let sparse = &markets[1];
         assert!(sparse.question.is_empty() && sparse.polymarket_condition_ids.is_empty());
         assert_eq!(sparse.outcome_names(), None);
+        // No fee given is an unknown fee, not a free market.
+        assert_eq!(sparse.fee_bps(), None);
         assert!(sparse.rewards.as_ref().unwrap().current.is_none());
         assert_eq!(
             (sparse.spread_threshold, sparse.share_threshold),
@@ -821,6 +838,30 @@ mod tests {
         // A language without translations is simply absent.
         let empty: RawTranslations = serde_json::from_str(r#"{"translations":{}}"#).unwrap();
         assert!(empty.translations.is_empty());
+    }
+
+    #[test]
+    fn a_fee_is_taken_at_face_value_only_when_believable_and_binary_means_two() {
+        let market = |json: serde_json::Value| serde_json::from_value::<Market>(json).unwrap();
+        let fee = |raw: serde_json::Value| {
+            market(serde_json::json!({"id": 1, "feeRateBps": raw})).fee_bps()
+        };
+        assert_eq!(fee(serde_json::json!(200)), Some(200.0));
+        assert_eq!(fee(serde_json::json!("150")), Some(150.0));
+        assert_eq!(fee(serde_json::json!(0)), Some(0.0));
+        for odd in [
+            serde_json::json!(null),
+            serde_json::json!(-5),
+            serde_json::json!(25_000),
+            serde_json::json!("lots"),
+        ] {
+            assert_eq!(fee(odd), None);
+        }
+        // A third outcome, whatever its index, makes a market that is not binary.
+        let three = market(serde_json::json!({"id": 2, "outcomes": [
+            {"name": "Yes", "indexSet": 1}, {"name": "No", "indexSet": 2}, {"name": "Maybe", "indexSet": 4}
+        ]}));
+        assert_eq!(three.outcome_names(), None);
     }
 
     #[test]

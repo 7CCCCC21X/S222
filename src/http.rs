@@ -95,16 +95,23 @@ impl RateGate {
         loop {
             let wait = {
                 let mut state = self.state.lock().await;
+                let now = Instant::now();
+                if state.resets_at.is_some_and(|at| at <= now) {
+                    // The window turned over: its first response sets the budget afresh.
+                    state.remaining = None;
+                    state.resets_at = None;
+                }
                 match (state.remaining, state.resets_at) {
-                    (Some(left), Some(at)) if left <= Self::RESERVE => {
-                        let wait = at.saturating_duration_since(Instant::now());
-                        if wait.is_zero() {
-                            // The window turned over: its first response sets the budget afresh.
-                            state.remaining = None;
+                    (Some(left), Some(at)) if left <= Self::RESERVE => at - now,
+                    _ => {
+                        // Counted against the window as it goes out, so that
+                        // requests sent together do not all go by the same figure
+                        // until their answers come back.
+                        if let Some(left) = state.remaining.as_mut() {
+                            *left = left.saturating_sub(1);
                         }
-                        wait
+                        Duration::ZERO
                     }
-                    _ => Duration::ZERO,
                 }
             };
             if wait.is_zero() {
@@ -119,20 +126,43 @@ impl RateGate {
         }
     }
 
-    async fn observe(&self, headers: &HeaderMap) {
+    async fn observe(&self, status: StatusCode, headers: &HeaderMap) {
         let number = |name: &str| headers.get(name)?.to_str().ok()?.trim().parse::<u32>().ok();
         let (limit, remaining, reset) = (
             number("ratelimit-limit"),
             number("ratelimit-remaining"),
             number("ratelimit-reset"),
         );
+        let now = Instant::now();
+        let mut state = self.state.lock().await;
         if remaining.is_none() && limit.is_none() {
+            // Refused for going too fast, with only a time to come back: that holds
+            // every request back, not only the one refused.
+            if status == StatusCode::TOO_MANY_REQUESTS
+                && let Some(wait) = reset_wait(headers)
+            {
+                state.remaining = Some(0);
+                state.resets_at = Some(now + wait.min(MAX_RESET_WAIT));
+            }
             return;
         }
-        let mut state = self.state.lock().await;
         state.limit = limit.or(state.limit);
-        state.remaining = remaining;
-        state.resets_at = reset.map(|secs| Instant::now() + Duration::from_secs(u64::from(secs)));
+        let resets_at = reset.map(|secs| now + Duration::from_secs(u64::from(secs)));
+        // Answers come back in any order. Within one window the budget only goes
+        // down, so an earlier answer arriving late does not raise it again.
+        let same_window = matches!(
+            (state.resets_at, resets_at),
+            (Some(known), Some(new)) if known > now && new <= known + Duration::from_secs(2)
+        );
+        if same_window {
+            state.remaining = match (state.remaining, remaining) {
+                (Some(known), Some(new)) => Some(known.min(new)),
+                (known, new) => new.or(known),
+            };
+        } else {
+            state.remaining = remaining;
+            state.resets_at = resets_at;
+        }
     }
 
     /// The per-minute limit last reported by the venue.
@@ -194,10 +224,10 @@ pub async fn fetch_json<T: DeserializeOwned>(
         }
         let retryable = match build().send().await {
             Ok(response) => {
-                if let Some(gate) = gate {
-                    gate.observe(response.headers()).await;
-                }
                 let status = response.status();
+                if let Some(gate) = gate {
+                    gate.observe(status, response.headers()).await;
+                }
                 if status.is_success() {
                     let body = response
                         .bytes()
@@ -384,7 +414,7 @@ mod tests {
         ] {
             headers.insert(name, value.parse().unwrap());
         }
-        gate.observe(&headers).await;
+        gate.observe(StatusCode::OK, &headers).await;
         assert_eq!(gate.limit().await, Some(240));
 
         // Five requests left is inside the reserve: both callers wait out the 30 seconds.
@@ -394,22 +424,109 @@ mod tests {
 
         // With budget to spare nobody waits.
         headers.insert("ratelimit-remaining", "200".parse().unwrap());
-        gate.observe(&headers).await;
+        gate.observe(StatusCode::OK, &headers).await;
         let started = Instant::now();
         gate.acquire().await;
         assert_eq!(started.elapsed(), Duration::ZERO);
 
         // Responses without rate limit headers leave the gate as it was.
-        gate.observe(&HeaderMap::new()).await;
+        gate.observe(StatusCode::OK, &HeaderMap::new()).await;
         assert_eq!(gate.limit().await, Some(240));
 
         // How much of the window is left is known until the window turns over.
         assert_eq!(RateGate::default().headroom().await, None);
         headers.insert("ratelimit-remaining", "60".parse().unwrap());
-        gate.observe(&headers).await;
+        gate.observe(StatusCode::OK, &headers).await;
         assert_eq!(gate.headroom().await, Some(0.25));
         tokio::time::sleep(Duration::from_secs(31)).await;
         assert_eq!(gate.headroom().await, None);
+    }
+
+    fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.insert(*name, reqwest::header::HeaderValue::from_static(value));
+        }
+        map
+    }
+
+    async fn remaining(gate: &RateGate) -> Option<u32> {
+        gate.state.lock().await.remaining
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_answer_does_not_raise_the_budget_of_its_window() {
+        let gate = RateGate::default();
+        let ok = StatusCode::OK;
+        gate.observe(
+            ok,
+            &headers(&[
+                ("ratelimit-limit", "100"),
+                ("ratelimit-remaining", "50"),
+                ("ratelimit-reset", "30"),
+            ]),
+        )
+        .await;
+        // An answer to a request sent earlier, still counting fewer requests.
+        gate.observe(
+            ok,
+            &headers(&[
+                ("ratelimit-limit", "100"),
+                ("ratelimit-remaining", "80"),
+                ("ratelimit-reset", "30"),
+            ]),
+        )
+        .await;
+        assert_eq!(remaining(&gate).await, Some(50));
+        // A new window starts afresh.
+        tokio::time::advance(Duration::from_secs(31)).await;
+        gate.observe(
+            ok,
+            &headers(&[
+                ("ratelimit-limit", "100"),
+                ("ratelimit-remaining", "99"),
+                ("ratelimit-reset", "60"),
+            ]),
+        )
+        .await;
+        assert_eq!(remaining(&gate).await, Some(99));
+        assert_eq!(gate.limit().await, Some(100));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn requests_count_as_they_go_out_and_wait_once_the_budget_is_spent() {
+        let gate = RateGate::default();
+        gate.observe(
+            StatusCode::OK,
+            &headers(&[("ratelimit-remaining", "20"), ("ratelimit-reset", "30")]),
+        )
+        .await;
+        let started = Instant::now();
+        for _ in 0..8 {
+            gate.acquire().await;
+        }
+        // Eight went out at once, before any answer: the gate counted them itself.
+        assert_eq!(remaining(&gate).await, Some(12));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        // The ninth waits for the window to turn over.
+        gate.acquire().await;
+        assert!(started.elapsed() >= Duration::from_secs(30));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_that_names_only_a_time_holds_everyone_back() {
+        let gate = RateGate::default();
+        gate.observe(
+            StatusCode::TOO_MANY_REQUESTS,
+            &headers(&[("retry-after", "7")]),
+        )
+        .await;
+        let started = Instant::now();
+        gate.acquire().await;
+        assert!(started.elapsed() >= Duration::from_secs(7));
+        // Other answers without rate headers change nothing.
+        gate.observe(StatusCode::OK, &headers(&[])).await;
+        assert_eq!(remaining(&gate).await, None);
     }
 
     #[test]

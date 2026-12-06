@@ -139,7 +139,24 @@ export function tagsOf(row, { points = true } = {}) {
   if (row.round) tags.push(tag("涨跌轮次", "滚动开盘的涨跌盘，每期只存活几分钟到一天"));
   if (row.in_play) tags.push(tag("● 进行中", "比赛已经开始，价格跳动快，价差多为瞬时", true));
   else if (row.match) tags.push(tag("单场比赛", "一场比赛的市场，赛后很快结算"));
-  if (row.resolving) tags.push(tag("⚑ 结算中", "Predict 上已有结果被提议，正在结算流程中", true));
-  if (row.by_index) tags.push(tag("按顺序对齐", "两边的结果名称写法不同，按顺序对应。下单前请自行核对方向"));
+  if (row.resolving) tags.push(tag("⚑ 结算中", resolvingNote(row), true));
+  if (row.by_index) tags.push(tag("按顺序对齐", "两边的结果名称写法不同，按顺序对应。下单前请自行核对方向", true));
+  if (row.fee_known === false) tags.push(tag("费率未知", "Predict 没有给出这个市场的吃单费率，按 2% 估算", true));
   return tags;
+}
+
+/** Where resolution is under way, as far as each venue says. */
+function resolvingNote(row) {
+  if (row.predict_resolving && row.poly_resolving) return "两边都已有结果被提议，正在结算流程中";
+  if (row.poly_resolving) return "Polymarket 上已有结果被提议（UMA 提议或争议中），Predict 这边可能还在正常交易，价格多半已在反映结果";
+  return "Predict 上已有结果被提议，正在结算流程中";
+}
+
+/**
+ * The name a market goes by on its Predict page, where one page lists several
+ * (a candidate, a team, a price line): what to look for after following the link.
+ */
+export function predictLabelOf(row) {
+  if (current === "zh" && row.label_zh) return row.label_zh;
+  return row.label ?? null;
 }

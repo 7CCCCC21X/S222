@@ -85,16 +85,27 @@ impl Group {
     }
 }
 
+/// The taker fee priced with when Predict gives none that can be believed: what
+/// it charges on every market it lists.
+pub const ASSUMED_PREDICT_FEE_BPS: f64 = 200.0;
+
 /// One question listed on both venues, with what is needed to price it on each.
 #[derive(Debug, Clone)]
 pub struct Pair {
     /// Predict market id. Also this pair's id in the API.
     pub id: u64,
     pub question: String,
+    /// The market's short name on its Predict page, where one page lists several
+    /// (a candidate, a range, a team). `None` when it is the question itself.
+    pub label: Option<String>,
     pub group: Group,
     pub variant: String,
-    /// An outcome has been proposed on Predict and resolution is under way.
+    /// An outcome has been put forward on either venue and resolution is under way.
     pub resolving: bool,
+    /// ...on Predict: an outcome has been proposed or disputed there.
+    pub predict_resolving: bool,
+    /// ...on Polymarket: UMA has a proposal or a dispute open.
+    pub poly_resolving: bool,
     pub neg_risk: bool,
     pub yield_bearing: bool,
     /// Predict's category for this market: its page there, and the unit translations come in.
@@ -102,7 +113,9 @@ pub struct Pair {
     pub predict_url: String,
     /// Names of the two outcomes on Predict. Prices are quoted in the first.
     pub predict_outcomes: [String; 2],
+    /// Predict's taker fee, or [`ASSUMED_PREDICT_FEE_BPS`] when it gave none to go by.
     pub predict_fee_bps: f64,
+    pub predict_fee_known: bool,
     pub predict_precision: u8,
     pub predict_liquidity: f64,
     pub predict_volume24h: f64,
@@ -148,18 +161,25 @@ impl Pair {
         }
         let (poly_fee_rate, poly_fee_exponent) = twin.taker_fee();
         let stats = market.stats.unwrap_or_default();
+        let (predict_resolving, poly_resolving) =
+            (is_resolving(market), twin.resolution_underway());
+        let (predict_fee_bps, predict_fee_known) = fee_of(market);
         Some(Pair {
             id: market.id,
             question: display_question(market),
+            label: label_of(market),
             group: Group::classify(twin.fee_type.as_deref(), &market.market_variant),
             variant: market.market_variant.clone(),
-            resolving: is_resolving(market),
+            resolving: predict_resolving || poly_resolving,
+            predict_resolving,
+            poly_resolving,
             neg_risk: market.is_neg_risk,
             yield_bearing: market.is_yield_bearing,
             category_slug: market.category_slug.clone(),
             predict_url: predict_url(&market.category_slug),
             predict_outcomes,
-            predict_fee_bps: market.fee_rate_bps,
+            predict_fee_bps,
+            predict_fee_known,
             predict_precision: market.decimal_precision.unwrap_or(2),
             predict_liquidity: stats.total_liquidity_usd,
             predict_volume24h: stats.volume24h_usd,
@@ -219,6 +239,20 @@ fn display_question(market: &Market) -> String {
         market.title.clone()
     } else {
         market.question.clone()
+    }
+}
+
+/// The short name a market goes by on a Predict page shared with others.
+fn label_of(market: &Market) -> Option<String> {
+    let title = market.title.trim();
+    (!title.is_empty() && title != market.question.trim()).then(|| title.to_string())
+}
+
+/// The fee to price a market with, and whether Predict gave it.
+fn fee_of(market: &Market) -> (f64, bool) {
+    match market.fee_bps() {
+        Some(bps) => (bps, true),
+        None => (ASSUMED_PREDICT_FEE_BPS, false),
     }
 }
 
@@ -323,7 +357,9 @@ pub struct Solo {
     pub category_slug: String,
     pub url: String,
     pub outcomes: [String; 2],
+    /// Predict's taker fee, or [`ASSUMED_PREDICT_FEE_BPS`] when it gave none to go by.
     pub fee_bps: f64,
+    pub fee_known: bool,
     pub precision: u8,
     pub liquidity: f64,
     pub volume24h: f64,
@@ -334,6 +370,7 @@ impl Solo {
     /// `None` when the market is not a plain two-outcome one.
     pub fn build(market: &Market, now_secs: i64) -> Option<Solo> {
         let stats = market.stats.unwrap_or_default();
+        let (fee_bps, fee_known) = fee_of(market);
         Some(Solo {
             id: market.id,
             question: display_question(market),
@@ -344,7 +381,8 @@ impl Solo {
             category_slug: market.category_slug.clone(),
             url: predict_url(&market.category_slug),
             outcomes: market.outcome_names()?,
-            fee_bps: market.fee_rate_bps,
+            fee_bps,
+            fee_known,
             precision: market.decimal_precision.unwrap_or(2),
             liquidity: stats.total_liquidity_usd,
             volume24h: stats.volume24h_usd,

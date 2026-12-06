@@ -283,6 +283,10 @@ pub fn walk(
         }
         // Size is quoted in shares bought; a fee taken in shares shrinks what is kept.
         let (yes_keep, no_keep) = (yes_fee.net_per_gross(py), no_fee.net_per_gross(pn));
+        if !(yes_keep > 0.0 && no_keep > 0.0) {
+            // A fee that takes the whole share leaves nothing to lock in.
+            break;
+        }
         let pairs = (yes_left * yes_keep).min(no_left * no_keep);
         if pairs > EPS {
             fill.shares += pairs;
@@ -293,11 +297,15 @@ pub fn walk(
             yes_left -= pairs / yes_keep;
             no_left -= pairs / no_keep;
         }
-        if yes_left <= EPS {
+        // A level is used up once what is left of it keeps nothing after fees. Judged
+        // on what is kept, so that the side that bounded this step always moves on:
+        // judged on what is left, a remainder just above nothing that keeps just
+        // below it would stop both sides for good.
+        if yes_left * yes_keep <= EPS {
             i += 1;
             yes_left = yes_asks.get(i).map_or(0.0, |l| l.size);
         }
-        if no_left <= EPS {
+        if no_left * no_keep <= EPS {
             j += 1;
             no_left = no_asks.get(j).map_or(0.0, |l| l.size);
         }
@@ -357,6 +365,95 @@ pub fn walk_direction(
     poly_fee: Fee,
 ) -> Fill {
     Legs::new(dir, predict, poly, predict_fee, poly_fee).walk()
+}
+
+/// One of a market's two outcomes: the one its book is priced in, or the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    First,
+    Second,
+}
+
+impl Outcome {
+    pub const BOTH: [Outcome; 2] = [Outcome::First, Outcome::Second];
+
+    /// Its place among the market's outcome names.
+    pub fn index(self) -> usize {
+        match self {
+            Outcome::First => 0,
+            Outcome::Second => 1,
+        }
+    }
+
+    /// The asks a taker lifts to buy this outcome, best first.
+    pub fn asks(self, book: &Book) -> Vec<Level> {
+        match self {
+            Outcome::First => book.asks.clone(),
+            Outcome::Second => book.no_asks(),
+        }
+    }
+
+    /// This outcome's best bid and ask, from a top of book priced in the first one.
+    pub fn top(self, top: &Top) -> Top {
+        match self {
+            Outcome::First => *top,
+            Outcome::Second => Top {
+                bid: top.ask.map(complement),
+                bid_size: top.ask_size,
+                ask: top.bid.map(complement),
+                ask_size: top.bid_size,
+            },
+        }
+    }
+}
+
+/// What buying one outcome outright comes to, taking its asks from the best.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+pub struct Buy {
+    /// Shares received, after fees taken in shares.
+    pub shares: f64,
+    /// USD paid, fees included.
+    pub cost: f64,
+    /// Price of the last level bought from, before fees: the worst price paid.
+    pub worst: f64,
+    /// Levels bought from.
+    pub levels: usize,
+}
+
+impl Buy {
+    /// All-in USD per share received.
+    pub fn avg(&self) -> Option<f64> {
+        (self.shares > EPS).then(|| self.cost / self.shares)
+    }
+}
+
+/// Buys from `asks`, best first, until `budget` USD is spent or the next level
+/// costs more than `max_unit` USD a share all in, whichever comes first. With
+/// neither, takes everything the asks hold.
+pub fn buy(asks: &[Level], fee: Fee, budget: Option<f64>, max_unit: Option<f64>) -> Buy {
+    let mut bought = Buy::default();
+    for level in asks {
+        let (unit, keep) = (fee.unit_cost(level.price), fee.net_per_gross(level.price));
+        if !(unit.is_finite() && unit > 0.0 && keep > 0.0)
+            || max_unit.is_some_and(|max| unit > max + EPS)
+        {
+            break;
+        }
+        let left = budget.map_or(f64::INFINITY, |budget| budget - bought.cost);
+        if left <= EPS {
+            break;
+        }
+        let take = (level.size * keep).min(left / unit);
+        if take <= EPS {
+            continue;
+        }
+        bought.shares += take;
+        bought.cost += take * unit;
+        bought.worst = level.price;
+        bought.levels += 1;
+    }
+    bought
 }
 
 /// Simple annualisation of a return earned over `days`. Positions resolving within
@@ -434,13 +531,17 @@ pub fn align_outcomes(predict: [&str; 2], poly: [&str; 2]) -> Alignment {
     let hits = |x: bool, y: bool| u8::from(x) + u8::from(y);
     let straight = hits(agree(&p[0], &m[0]), agree(&p[1], &m[1]));
     let crossed = hits(agree(&p[0], &m[1]), agree(&p[1], &m[0]));
-    // One matching name is enough when nothing points the other way: sports markets
-    // often abbreviate one team ("WPG" for "Jets") and spell the other alike ("UTAH").
     if straight > crossed {
+        // One matching name is enough to confirm the order: sports markets often
+        // abbreviate one team ("WPG" for "Jets") and spell the other alike ("UTAH").
         Alignment::SameByName
-    } else if crossed > straight {
+    } else if crossed == 2 && straight == 0 {
         Alignment::Reversed
     } else {
+        // Overturning the order takes both names. One alone is as likely a short
+        // name that happens to start the other side's: of some 7,900 linked
+        // markets, the one this caught ("CSU" against "CSUN Matadors") was in the
+        // same order after all, as every other was.
         Alignment::SameByIndex
     }
 }
@@ -653,6 +754,72 @@ mod tests {
     }
 
     #[test]
+    fn walk_moves_past_a_level_that_keeps_nothing_after_fees() {
+        // 1.01e-9 shares are something, but after Predict's 2% they are nothing.
+        // Judged on what was left rather than what is kept, this walk never ended.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let yes = [lv(0.50, 1.01e-9), lv(0.50, 100.0)];
+            let fill = walk(&yes, PREDICT, &[lv(0.40, 1000.0)], FREE, 0.0);
+            sender.send(fill).unwrap();
+        });
+        let fill = receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the walk to finish");
+        close(fill.shares, 98.0);
+        // The same when a level is left with such a remainder part-way through.
+        let yes = [lv(0.50, 100.0 + 1.01e-9), lv(0.51, 100.0)];
+        let no = [lv(0.40, 98.0), lv(0.41, 1000.0)];
+        let fill = walk(&yes, PREDICT, &no, FREE, 0.0);
+        close(fill.shares, 98.0 + 100.0 * PREDICT.net_per_gross(0.51));
+    }
+
+    #[test]
+    fn buying_one_outcome_walks_its_asks_within_a_budget_or_a_price() {
+        let asks = [lv(0.40, 100.0), lv(0.45, 100.0), lv(0.60, 1000.0)];
+        // $60 buys the 100 at 40c and $20 worth at 45c.
+        let bought = buy(&asks, FREE, Some(60.0), None);
+        close(bought.shares, 100.0 + 20.0 / 0.45);
+        close(bought.cost, 60.0);
+        assert_eq!((bought.worst, bought.levels), (0.45, 2));
+        close(bought.avg().unwrap(), 60.0 / (100.0 + 20.0 / 0.45));
+        // A price limit stops at the first level that costs more.
+        let capped = buy(&asks, FREE, None, Some(0.50));
+        close(capped.shares, 200.0);
+        assert_eq!(capped.worst, 0.45);
+        // A budget larger than the book takes all of it.
+        let all = buy(&asks, FREE, Some(1e9), None);
+        close(all.shares, 1200.0);
+        assert_eq!(buy(&[], FREE, Some(10.0), None), Buy::default());
+        assert_eq!(Buy::default().avg(), None);
+
+        // Predict takes its fee in shares: 67c NO at 200 bps costs 67.67c a share kept,
+        // 2.33c under a Polymarket offer at 70c.
+        let no = [lv(0.67, 100.0), lv(0.72, 100.0)];
+        let bought = buy(&no, PREDICT, None, Some(0.70));
+        close(bought.cost, 67.0);
+        close(bought.shares, 100.0 * PREDICT.net_per_gross(0.67));
+        assert!((0.70 - bought.avg().unwrap() - 0.0233).abs() < 1e-4);
+    }
+
+    #[test]
+    fn the_second_outcome_is_the_first_mirrored() {
+        let book = Book::new(vec![lv(0.30, 50.0), lv(0.29, 10.0)], vec![lv(0.32, 80.0)]);
+        assert_eq!(Outcome::First.asks(&book), book.asks);
+        assert_eq!(
+            Outcome::Second.asks(&book),
+            vec![lv(0.70, 50.0), lv(0.71, 10.0)]
+        );
+        let top = Outcome::Second.top(&book.top());
+        assert_eq!(
+            (top.bid, top.bid_size, top.ask, top.ask_size),
+            (Some(0.68), Some(80.0), Some(0.70), Some(50.0))
+        );
+        assert_eq!(Outcome::First.top(&book.top()), book.top());
+        assert_eq!((Outcome::First.index(), Outcome::Second.index()), (0, 1));
+    }
+
+    #[test]
     fn walk_direction_uses_the_mirrored_book() {
         let predict = Book::new(vec![lv(0.30, 50.0)], vec![lv(0.32, 80.0)]);
         let poly = Book::new(vec![lv(0.36, 60.0)], vec![lv(0.37, 40.0)]);
@@ -719,14 +886,24 @@ mod tests {
             align_outcomes(["Under 2.5", "Over 2.5"], ["Over", "Under"]),
             Alignment::Reversed
         );
-        // One name in common settles it either way.
+        // One name in common confirms the order...
         assert_eq!(
             align_outcomes(["WPG", "UTAH"], ["Jets", "Utah"]),
             Alignment::SameByName
         );
+        // ...but does not overturn it: that takes both.
         assert_eq!(
             align_outcomes(["UTAH", "WPG"], ["Jets", "Utah"]),
-            Alignment::Reversed
+            Alignment::SameByIndex
+        );
+        // The one market a single name used to reverse, wrongly: "CSU" starts
+        // "CSUN Matadors", but here it is the other team, Bakersfield.
+        assert_eq!(
+            align_outcomes(
+                ["CSUNR", "CSU"],
+                ["CSUN Matadors", "Bakersfield Roadrunners"]
+            ),
+            Alignment::SameByIndex
         );
         // Nothing in common: trust the order.
         assert_eq!(
